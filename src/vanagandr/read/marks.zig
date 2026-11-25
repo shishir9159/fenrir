@@ -18,6 +18,7 @@ const Session = @import("Session.zig");
 const frame = @import("frame.zig");
 const selection = @import("selection.zig");
 const plugins_mod = @import("plugins.zig");
+const patch_mod = @import("patch.zig");
 
 const gelgja = fenrir.gelgja;
 const gleipnir = fenrir.gleipnir;
@@ -313,6 +314,8 @@ pub const Typing = union(enum) {
     comment: u64,
     /// A new comment on the anchor with this number.
     new: u64,
+    /// The correction of the patch with this anchor, typed on the page.
+    patch: u64,
 };
 
 /// `]a`, `[a`, `]c`, `[c`. In edit mode from the highlight in hand, which
@@ -489,7 +492,8 @@ pub fn beginNote(s: *Session) void {
         s.keymap.mode = if (b.marks.count() == 0) .normal else .edit;
         return;
     };
-    if (b.marks.items()[i].kind == .patch) return noComment(s);
+    // `a` on a patch is `s`: what a patch has to change is what it says.
+    if (b.marks.items()[i].kind == .patch) return patch_mod.beginEdit(s);
     s.note.clearRetainingCapacity();
     if (focusedComment(s)) |c| {
         const comment = b.marks.comments.items[c];
@@ -553,7 +557,9 @@ fn noAnchor(s: *Session) void {
 }
 
 pub fn noteChar(s: *Session, c: u21) void {
-    if (s.note.items.len >= Session.max_note) return;
+    const typing_patch = s.typing != null and s.typing.? == .patch;
+    const limit: usize = if (typing_patch) Library.max_correction else Session.max_note;
+    if (s.note.items.len >= limit) return;
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(c, &buf) catch return;
     s.note.appendSlice(s.gpa, buf[0..n]) catch {};
@@ -596,6 +602,9 @@ pub fn commitNote(s: *Session) void {
             const at = b.marks.addComment(s.gpa, .{ .anchor = anchor, .text = s.note.items }, false) catch return;
             s.focus_comment = b.marks.comments.items[at].key;
         },
+        // Nothing typed is a correction too: the words go, and nothing
+        // takes their place.
+        .patch => |anchor| b.marks.correct(s.gpa, anchor, s.note.items) catch {},
     }
 }
 

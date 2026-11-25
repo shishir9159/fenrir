@@ -916,6 +916,14 @@ pub fn execFrom(s: *Session, raw: []const u8, from: Origin) bool {
                 s.say("{d} highlights, {d} lines of ink and {d} pieces of patches in this document", .{ all - strokes - pieces, strokes, pieces });
             }
         },
+        .patch => if (caps.marks) {
+            // With words, the correction is those words and nothing is
+            // typed; without, it is typed on the page as `s` types it.
+            if (args.len == 0) {
+                s.keymap.mode = .note;
+                patch.fromSelection(s, null);
+            } else patch.fromSelection(s, args);
+        } else return s.absent(name),
         .mnext => if (caps.marks) marks.jumpMark(s, .{ .forwards = true }) else return s.absent(name),
         .mprevious => if (caps.marks) marks.jumpMark(s, .{ .forwards = false }) else return s.absent(name),
         .cnext => if (caps.marks) marks.jumpMark(s, .{ .forwards = true, .comments = true }) else return s.absent(name),
@@ -1329,6 +1337,12 @@ pub fn apply(s: *Session, cmd: keys.Command) bool {
         .comment_selection => if (caps.marks) marks.commentSelection(s) else {
             s.keymap.mode = .normal;
         },
+        .patch_selection => if (caps.marks) patch.fromSelection(s, null) else {
+            s.keymap.mode = .normal;
+        },
+        .edit_patch => if (caps.marks) patch.beginEdit(s) else {
+            s.keymap.mode = .normal;
+        },
 
         .toggle_highlight => if (caps.marks) marks.toggleMark(s),
         .clear_highlights => if (caps.marks) marks.clearMarks(s),
@@ -1552,7 +1566,11 @@ pub fn statusLine(s: *Session) chrome_mod.Status {
 
     switch (mode) {
         .note => if (caps.marks) {
-            st.typing = s.note.items;
+            // A correction is typed on the page, against what it replaces;
+            // the bar says only that it is being typed.
+            if (s.typing != null and s.typing.? == .patch) {
+                st.mode = "-- PATCH --";
+            } else st.typing = s.note.items;
         },
         // The colon belongs to the line being typed and not beside it:
         // `:zoom 150` is one thing a person is writing, and a gap in the
@@ -1578,7 +1596,7 @@ pub fn statusLine(s: *Session) chrome_mod.Status {
         if (!filter.matches(held, b.marks.said(held.anchor))) filter = .{};
         const at = b.marks.placeOf(held, &filter);
         var wr: std.Io.Writer = .fixed(&s.mode_buf);
-        wr.print("{s} {d}/{d}", .{ mode.label(), at.place, at.of }) catch {};
+        wr.print("{s} {d}/{d}", .{ st.mode, at.place, at.of }) catch {};
         st.mode = s.mode_buf[0..wr.end];
         if (mode == .edit) {
             if (marks.focusedComment(s)) |c| st.note = b.marks.comments.items[c].text;

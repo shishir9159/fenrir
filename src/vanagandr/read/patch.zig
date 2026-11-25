@@ -37,7 +37,9 @@ const fenrir = @import("fenrir");
 
 const Session = @import("Session.zig");
 const glyphmod = @import("../glyphs.zig");
+const marks = @import("marks.zig");
 const render = @import("render.zig");
+const selection = @import("selection.zig");
 
 const gelgja = fenrir.gelgja;
 const hlidskjalf = fenrir.hlidskjalf;
@@ -50,6 +52,7 @@ const Buffer = hlidskjalf.Buffer;
 const Hull = hlidskjalf.patch.Hull;
 const Marks = hlidskjalf.Marks;
 const View = hlidskjalf.View;
+const keys = hlidskjalf.keys;
 const Fonts = tyr.Fonts;
 
 /// What the session keeps for patches between frames: the fonts asked for,
@@ -106,6 +109,9 @@ const Laid = struct {
     face: Fonts.FontId,
     first: u32,
     count: u32,
+    /// How much of the text the rows hold: less than all of it when the
+    /// correction is longer than its patch has room for.
+    end: u32,
 };
 
 /// One line of a correction: the bytes it shows, on which piece, and where
@@ -125,6 +131,92 @@ const laid_limit = 128;
 /// The interface's face for what the page's cannot set.
 fn fallbackFace(s: *Session) Fonts.FontId {
     return if (s.chrome) |c| c.face else 0;
+}
+
+// -- making one ---------------------------------------------------------------
+
+/// Visual `s` and `:patch`: the selection hidden under a patch, one piece a
+/// column a page, as one step. With `text` the correction is that and is
+/// kept at once; without, it is typed on the page, the patch in hand, and
+/// enter keeps it.
+pub fn fromSelection(s: *Session, text: ?[]const u8) void {
+    const v = s.view();
+    const sel = selection.activeSelection(s, v) orelse return nothing(s);
+    const whole = selection.lineSelection(s);
+    defer selection.clearSelection(s);
+
+    var boxes: std.ArrayList(selection.PageBox) = .empty;
+    defer boxes.deinit(s.gpa);
+    selection.selectionBoxes(s, v.buffer, sel[0], sel[1], whole, &boxes) catch return nothing(s);
+    if (boxes.items.len == 0) return nothing(s);
+
+    var lines: std.ArrayList(hlidskjalf.patch.Line) = .empty;
+    defer lines.deinit(s.gpa);
+    var hulls: std.ArrayList(Hull) = .empty;
+    defer hulls.deinit(s.gpa);
+    for (boxes.items) |pb| lines.append(s.gpa, .{ .page = pb.page, .column = pb.column, .box = pb.box }) catch return;
+    hlidskjalf.patch.hulls(s.gpa, lines.items, whole, &hulls) catch return;
+
+    const b = s.buffer(v.buffer);
+    b.marks.beginGroup();
+    defer b.marks.beginGroup();
+    const anchor = b.marks.newName();
+    var first: ?u64 = null;
+    for (hulls.items) |h| {
+        const at = b.marks.add(s.gpa, .{
+            .kind = .patch,
+            .page = h.page,
+            .box = h.box,
+            .insets = h.insets,
+            .color = marks.patch_colour,
+            .anchor = anchor,
+            .text = text orelse "",
+        }, false) catch return;
+        if (first == null) first = b.marks.items()[at].key;
+    }
+    marks.focusMark(s, first);
+    if (text != null) {
+        s.keymap.mode = .edit;
+        return;
+    }
+    s.note.clearRetainingCapacity();
+    s.typing = .{ .patch = anchor };
+    s.status = "type the correction -- enter keeps it, escape leaves the words hidden, u takes the patch back";
+}
+
+/// Edit mode's `s`, and `a` on a patch: its correction, typed again.
+pub fn beginEdit(s: *Session) void {
+    const b = s.buffer(s.view().buffer);
+    const i = marks.focusedMarkIndex(s) orelse {
+        s.keymap.mode = if (b.marks.count() == 0) .normal else .edit;
+        return;
+    };
+    const held = b.marks.items()[i];
+    if (held.kind != .patch) {
+        s.keymap.mode = .edit;
+        s.status = "s types a patch's correction -- this is not a patch; v, a selection and s makes one";
+        return;
+    }
+    s.note.clearRetainingCapacity();
+    s.note.appendSlice(s.gpa, held.text) catch {};
+    s.typing = .{ .patch = held.anchor };
+}
+
+/// A patch asked for where nothing is selected, or the words are not known
+/// yet.
+fn nothing(s: *Session) void {
+    s.keymap.mode = .normal;
+    s.typing = null;
+    s.status = "nothing to patch -- select the words first";
+}
+
+/// The patch whose correction is being typed, if one is.
+fn typingOn(s: *const Session) ?u64 {
+    const t = s.typing orelse return null;
+    return switch (t) {
+        .patch => |anchor| anchor,
+        else => null,
+    };
 }
 
 // -- the font -----------------------------------------------------------------
@@ -328,6 +420,7 @@ fn laidFor(s: *Session, b: *Buffer, anchor: u64, text: []const u8, look: Look, k
         .face = face,
         .first = first,
         .count = @intCast(s.patches.rows.items.len - first),
+        .end = @intCast(at),
     };
     s.patches.laid.append(s.gpa, laid) catch return null;
     return laid;
@@ -389,32 +482,53 @@ pub fn drawPatches(s: *Session, v: *View, b: *Buffer, index: u32, range: View.Vi
     const c = s.chrome orelse return;
     if (c.atlas == 0) return;
 
+    // The patch being typed shows what is typed, in place, and where the
+    // next letter goes -- in the window it is being typed in.
+    const typed = if (in_focus) typingOn(s) else null;
     for (b.marks.items()) |mark| {
         if (mark.kind != .patch) continue;
         if (mark.page < range.first or mark.page >= range.end) continue;
+        const live = typed != null and typed.? == mark.anchor;
+        const text = if (live) s.note.items else mark.text;
         const look = lookOf(s, b, index, mark.anchor) orelse Look{ .anchor = mark.anchor, .doc = 0, .object = 0, .size = guessedSize(mark) };
-        const laid = laidFor(s, b, mark.anchor, mark.text, look, v.zoom) orelse continue;
+        const laid = laidFor(s, b, mark.anchor, text, look, v.zoom) orelse continue;
         const page: ?*const Face = if (faceOf(s, look.doc, look.object)) |f| (if (f.state == .ready) f else null) else null;
         const w = v.windowBox(mark.page, mark.box);
+        // The caret is after the last letter laid: on the first row that
+        // ends where the laid text does, which is the first row when there
+        // is no text yet.
+        var caret: ?usize = null;
+        if (live) for (s.patches.rows.items[laid.first..][0..laid.count], 0..) |row, r| {
+            if (row.to != laid.end) continue;
+            caret = r;
+            break;
+        };
         over.pushClip(w);
         defer over.popClip();
-        for (s.patches.rows.items[laid.first..][0..laid.count]) |row| {
+        for (s.patches.rows.items[laid.first..][0..laid.count], 0..) |row, r| {
             if (row.piece != mark.key) continue;
-            try setRow(c, over, page, laid, mark.text[row.from..row.to], .{
+            const origin: gelgja.Point = .{
                 .x = w.min_x + (row.left - mark.box.min_x) * v.zoom,
                 .y = w.min_y + (mark.box.max_y - row.baseline) * v.zoom,
-            });
+            };
+            const pen = try setRow(c, over, page, laid, text[row.from..row.to], origin);
+            if (caret != null and caret.? == r) {
+                const h = laid.px;
+                try over.fill(.fromRect(pen, @round(origin.y) - h * 0.75, pen + @max(1, h / 14), @round(origin.y) + h * 0.2), ink);
+            }
         }
+        if (live and laid.end < text.len) s.status = "the correction runs past its patch -- what does not fit is not shown";
     }
 }
 
 /// One row of a correction, from the pen at its baseline in window pixels.
-fn setRow(c: anytype, over: *DrawList, page: ?*const Face, laid: Laid, text: []const u8, origin: gelgja.Point) !void {
+/// Returns where the pen finished.
+fn setRow(c: anytype, over: *DrawList, page: ?*const Face, laid: Laid, text: []const u8, origin: gelgja.Point) !f32 {
     const fonts = &c.fonts;
     const fallback = c.face;
     const base_y = @round(origin.y);
     var pen = origin.x;
-    var it = (std.unicode.Utf8View.init(text) catch return).iterator();
+    var it = (std.unicode.Utf8View.init(text) catch return pen).iterator();
     while (it.nextCodepoint()) |cp| {
         const set = setOf(fonts, page, fallback, cp);
         defer pen += set.advance * laid.px;
@@ -438,6 +552,7 @@ fn setRow(c: anytype, over: *DrawList, page: ?*const Face, laid: Laid, text: []c
         try over.glyph(dst, c.atlas, src, ink);
         try over.glyph(dst, c.atlas, src, ink);
     }
+    return pen;
 }
 
 /// A hull, opaque: the rectangle between its slopes, and each slope a row a
@@ -494,6 +609,65 @@ test "a hull is drawn as its body and a row a pixel for each slope" {
     over.reset(.fromRect(0, 0, 800, 800));
     try body(&over, .{ .box = h.box }, w, 2, .white);
     try testing.expectEqual(@as(usize, 1), over.instances.items.len);
+}
+
+const fixtures = @import("fixtures.zig");
+
+test "s hides a selection under one patch, typed on the page, kept on enter and typed again" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try fixtures.sessionOf(gpa, fixtures.fakePages(&buf, 2), 1, 1000, 800);
+    defer fixtures.closeSession(&s);
+    try fixtures.putText(&s, 0, 3, 8);
+
+    // `v` from the middle of the first line, `jj`, `s`: three lines, one
+    // column, one piece, cut where the selection began and ended.
+    const v = s.view();
+    v.cursorTo(.{ .page = 0, .line = 0, .column = 2 }, s.buffer(0).textMap(0).?);
+    s.keymap.mode = .visual;
+    _ = s.apply(.enter_visual);
+    _ = s.apply(.{ .move_cursor = .down });
+    _ = s.apply(.{ .move_cursor = .down });
+    _ = s.apply(.{ .move_cursor = .line_start });
+    s.keymap.mode = .note;
+    _ = s.apply(.patch_selection);
+
+    const marks_ = &s.buffer(0).marks;
+    try testing.expectEqual(@as(usize, 1), marks_.count());
+    const piece = marks_.items()[0];
+    try testing.expectEqual(Marks.Kind.patch, piece.kind);
+    try testing.expect(piece.insets.head > 0);
+    try testing.expect(piece.insets.tail > 0);
+    try testing.expect(s.view().anchor == null);
+    // Typed on the page: the bar says a patch is being typed, not what.
+    for ("the") |ch| _ = s.apply(.{ .note_char = ch });
+    try testing.expectEqualStrings("-- PATCH -- 1/1", s.statusLine().mode);
+    try testing.expectEqual(@as(?[]const u8, null), s.statusLine().typing);
+    try testing.expectEqualStrings("", marks_.items()[0].text);
+    s.keymap.mode = .edit;
+    _ = s.apply(.note_commit);
+    try testing.expectEqualStrings("the", marks_.items()[0].text);
+
+    // `s` in edit mode opens it on what it says; escape leaves it so.
+    s.keymap.mode = .note;
+    _ = s.apply(.edit_patch);
+    try testing.expectEqualStrings("the", s.note.items);
+    _ = s.apply(.note_backspace);
+    s.keymap.mode = .edit;
+    _ = s.apply(.leave_mode);
+    try testing.expectEqualStrings("the", marks_.items()[0].text);
+
+    // A patch holds its correction and nothing else: `c` on it says so.
+    s.keymap.mode = .note;
+    _ = s.apply(.add_comment);
+    try testing.expectEqual(keys.Mode.edit, s.keymap.mode);
+    try testing.expectEqual(@as(usize, 0), marks_.comments.items.len);
+
+    // One step undoes the correction, the next the patch.
+    _ = s.apply(.undo);
+    try testing.expectEqualStrings("", marks_.items()[0].text);
+    _ = s.apply(.undo);
+    try testing.expectEqual(@as(usize, 0), marks_.count());
 }
 
 test "the size steps in eighths of an octave" {

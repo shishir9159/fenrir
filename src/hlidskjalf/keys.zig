@@ -18,13 +18,17 @@
 //!   enter highlights the selection, `_` underlines it, `-` strikes it
 //!   through and `~` squiggles it; `d` removes marks under it, a digit
 //!   highlights it in that colour. `c` highlights it and starts a comment
-//!   on it. This is the keyboard's only way to select, and the author asked
+//!   on it; `s` hides it under a patch and starts the correction, typed on
+//!   the page -- Vim's substitute, which is what a patch is. This is the
+//!   keyboard's only way to select, and the author asked
 //!   that it stay so: no shifted motions or select-all in another mode, and
 //!   no "keyboard selection beyond visual mode" as a feature still to come.
 //! * **edit** -- changing marks that exist. `i` walks to the mark at or after
 //!   the cursor; `n` and `N` go between them; a digit recolours, `m _ - ~`
 //!   restyle, `d` deletes, `a` edits the comment in hand and `c` starts
-//!   another on the same anchor.
+//!   another on the same anchor. On a patch, `s` types its correction again
+//!   and `x` takes it off, every piece of it.
+//! * **note** is also where a patch's correction is typed, on the page.
 //! * **draw** -- freehand ink. `d` enters it and the pointer is a pen; a digit
 //!   picks the colour, `[` and `]` change its width. Nothing is bound to a
 //!   motion here because the hand is on the mouse, which is the argument for
@@ -203,6 +207,9 @@ pub const Command = union(enum) {
     /// `c`: highlight the selection, as one anchor, and start a comment on
     /// it. Sent with the mode already `note`, as `enter_note` is.
     comment_selection,
+    /// `s`: hide the selection under a patch and start its correction,
+    /// typed in place. Sent with the mode already `note`.
+    patch_selection,
 
     // -- normal
     /// Highlight the cursor's line, or remove the highlight under the cursor.
@@ -225,6 +232,9 @@ pub const Command = union(enum) {
     /// `c` in edit mode: start another comment on the anchor in hand, where
     /// `a` changes the comment in hand.
     add_comment,
+    /// `s` in edit mode: type the correction of the patch in hand again.
+    /// Sent with the mode already `note`.
+    edit_patch,
 
     // -- draw
     /// The pen's colour, by its place in the palette. The same index a digit
@@ -724,6 +734,10 @@ fn visualKey(state: *State, c: u21, out: *Result) void {
             state.mode = .note;
             break :blk .comment_selection;
         },
+        's' => blk: {
+            state.mode = .note;
+            break :blk .patch_selection;
+        },
         'u' => .undo,
         // The same key again leaves; the other visual key switches kind, as
         // `v` and `V` do in Vim.
@@ -766,6 +780,10 @@ fn editKey(state: *State, c: u21, out: *Result) void {
         'c' => blk: {
             state.mode = .note;
             break :blk .add_comment;
+        },
+        's' => blk: {
+            state.mode = .note;
+            break :blk .edit_patch;
         },
         'q' => blk: {
             state.mode = .normal;
@@ -1022,6 +1040,28 @@ test "edit mode walks, recolours, deletes and starts a note" {
     // `q` in edit mode leaves the mode, not the reader.
     try testing.expectEqual(Command.leave_mode, command(&state, typing("q")).items()[0]);
     try testing.expectEqual(Mode.normal, state.mode);
+}
+
+test "s patches a selection, and in edit mode types the patch in hand again" {
+    var state: State = .{ .mode = .visual_line };
+    try testing.expectEqual(Command.patch_selection, command(&state, typing("s")).items()[0]);
+    try testing.expectEqual(Mode.note, state.mode);
+    // What follows in the same frame is the correction, and enter keeps it.
+    state.mode = .visual;
+    const out = command(&state, typing("steh"));
+    try testing.expectEqual(Command.patch_selection, out.items()[0]);
+    try testing.expectEqual(@as(u21, 't'), out.items()[1].note_char);
+    try testing.expectEqual(@as(usize, 4), out.len);
+
+    state.mode = .edit;
+    try testing.expectEqual(Command.edit_patch, command(&state, typing("s")).items()[0]);
+    try testing.expectEqual(Mode.note, state.mode);
+    // And `x` takes the patch in hand off, as it does any mark.
+    state.mode = .edit;
+    try testing.expectEqual(Command.delete_mark, command(&state, typing("x")).items()[0]);
+    // Normal mode's `s` is nothing yet.
+    state.mode = .normal;
+    try testing.expectEqual(@as(usize, 0), command(&state, typing("s")).len);
 }
 
 test "_ - and ~ mark a selection and restyle a mark, and still zoom in normal mode" {
