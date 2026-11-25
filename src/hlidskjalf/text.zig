@@ -54,6 +54,16 @@
 //! is `gapIsSpace`, which is worth reading before changing anything about
 //! word boundaries.
 //!
+//! ## Patches
+//!
+//! A patch is a reader's correction, and the page's text reads it: `splice`
+//! takes the glyphs a patch covers out of `Page.text` and puts its
+//! correction in their place, so `/`, `n`, and anything else that reads the
+//! words reads the corrected document. Only the text: the boxes and lines
+//! stay where the glyphs are, so a caret and a selection still walk the
+//! page as it is printed. The file is never touched -- every other reader
+//! extracts the original, and undoing a patch costs nothing.
+//!
 //! ## Displayed equations are still wrong, and are the next thing here
 //!
 //! Inline mathematics is handled: `fold` puts a dropped subscript back on the
@@ -81,6 +91,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const gelgja = @import("../gelgja.zig");
+const patch = @import("patch.zig");
 
 const Bounds = gelgja.Bounds;
 const DisplayList = gelgja.DisplayList;
@@ -487,6 +498,95 @@ fn flatten(
     }
 
     return text.toOwnedSlice(gpa);
+}
+
+/// One piece of a patch, as the text sees it: where it is, and what it says
+/// in place of the glyphs under it. A patch's correction is on its first
+/// piece in reading order; the rest say nothing, being the same words
+/// carried on.
+pub const Patch = struct {
+    hull: patch.Hull,
+    text: []const u8,
+};
+
+/// `page` with the glyphs under `patches` saying the corrections instead:
+/// a copy, owned by the caller, whose boxes and lines are `page`'s with
+/// their spans moved.
+///
+/// A glyph is under a patch when its middle is; the first such glyph in
+/// reading order says the whole correction, which the rest of that patch's
+/// glyphs and the spaces and line breaks between them give way to.
+pub fn splice(gpa: Allocator, page: Page, patches: []const Patch) Allocator.Error!Page {
+    const boxes = try gpa.dupe(Box, page.boxes);
+    errdefer gpa.free(boxes);
+    const lines = try gpa.dupe(Line, page.lines);
+    errdefer gpa.free(lines);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, page.text.len);
+
+    // Where each box's span ends in the new text, for the lines'.
+    const ends = try gpa.alloc(u32, boxes.len);
+    defer gpa.free(ends);
+
+    var said: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, patches.len);
+    defer said.deinit(gpa);
+    var copied: u32 = 0;
+    var last: ?usize = null;
+    for (boxes, ends) |*b, *end| {
+        const under = coveredBy(patches, b.*);
+        // What the page put between this glyph and the one before -- a word
+        // space, a line break -- unless both are under one patch.
+        const gap = page.text[@min(copied, b.at)..b.at];
+        if (under == null or last == null or under.? != last.?) try out.appendSlice(gpa, gap);
+        copied = b.at + b.len;
+
+        const at: u32 = @intCast(out.items.len);
+        if (under) |p| {
+            if (!said.isSet(p)) {
+                said.set(p);
+                try out.appendSlice(gpa, patches[p].text);
+                b.len = @intCast(@min(patches[p].text.len, std.math.maxInt(u8)));
+            } else b.len = 0;
+            b.at = at;
+            end.* = @intCast(out.items.len);
+        } else {
+            try out.appendSlice(gpa, page.text[b.at..][0..b.len]);
+            b.at = at;
+            end.* = @intCast(out.items.len);
+        }
+        last = under;
+    }
+    try out.appendSlice(gpa, page.text[@min(copied, page.text.len)..]);
+
+    for (lines) |*l| {
+        if (l.count == 0) continue;
+        const first = boxes[l.first];
+        var end: u32 = first.at;
+        for (ends[l.first..][0..l.count]) |e| end = @max(end, e);
+        l.at = first.at;
+        l.len = end - first.at;
+    }
+    return .{ .boxes = boxes, .lines = lines, .text = try out.toOwnedSlice(gpa) };
+}
+
+/// The patch a glyph is under, by index, or null: the one with both its
+/// top-left and its bottom-right inside the hull, a tenth in from each.
+///
+/// Not its middle. A hull covers the foot of the words before its first
+/// line's and the top of those after its last line's (`patch.hullOf`), and
+/// the middle of one of those is under the cut; its corners are not. A
+/// space is under a patch the same way, so the words a patch hides take
+/// their spaces with them.
+fn coveredBy(patches: []const Patch, b: Box) ?usize {
+    const w = b.box.width() * 0.1;
+    const h = b.box.height() * 0.1;
+    const head: Point = .{ .x = b.box.min_x + w, .y = b.box.max_y - h };
+    const tail: Point = .{ .x = b.box.max_x - w, .y = b.box.min_y + h };
+    for (patches, 0..) |p, i| {
+        if (p.hull.contains(head) and p.hull.contains(tail)) return i;
+    }
+    return null;
 }
 
 /// Whether the space between two glyphs on a line is a word boundary.
@@ -1839,6 +1939,44 @@ test "a byte of the page's text goes back to the glyph that wrote it" {
     // The newline was written by nobody, so it belongs to the glyph before
     // it -- a match that starts on a line break still has to be drawn.
     try testing.expectEqualStrings("c", page.stringOf(page.boxes[page.glyphAt(3).?]));
+}
+
+test "a patch says its correction in place of the glyphs under it, and nothing else moves" {
+    const gpa = testing.allocator;
+    // Three lines of "abc def", ten points a glyph.
+    var glyphs: [21]DisplayList.Glyph = undefined;
+    var cmds: [6]DisplayList.DrawCmd = undefined;
+    for (0..3) |row| {
+        for (0..7) |col| {
+            const x: f32 = if (col < 4) @floatFromInt(col * 10) else @floatFromInt(col * 10 - 40);
+            glyphs[row * 7 + col] = .{ .code = "abc def"[col], .offset = .{ .x = x, .y = 0 } };
+        }
+        const y = 700 - 20 * @as(f32, @floatFromInt(row));
+        cmds[row * 2] = .{ .text = .{ .size = 10, .transform = .translation(100, y), .glyphs = .{ .start = @intCast(row * 7), .count = 3 }, .advance = 30 } };
+        cmds[row * 2 + 1] = .{ .text = .{ .size = 10, .transform = .translation(140, y), .glyphs = .{ .start = @intCast(row * 7 + 4), .count = 3 }, .advance = 30 } };
+    }
+    var page = try build(gpa, .{ .glyphs = &glyphs, .cmds = &cmds });
+    defer page.deinit(gpa);
+
+    // Everything from the second line's "def" to the third line's "abc".
+    const hull = patch.hullOf(0, &.{ .fromRect(140, 678, 170, 687.5), .fromRect(100, 658, 130, 667.5) }, false);
+    var fixed = try splice(gpa, page, &.{.{ .hull = hull, .text = "XYZ" }});
+    defer fixed.deinit(gpa);
+
+    try testing.expectEqualStrings("abc def\nabc XYZ def", fixed.text);
+    // The boxes and lines are where they were; only what they say moved.
+    try testing.expectEqual(page.boxes.len, fixed.boxes.len);
+    try testing.expectEqual(page.lines[1].box, fixed.lines[1].box);
+    try testing.expectEqualStrings("abc def", fixed.lines[0].string(fixed));
+    try testing.expectEqualStrings("abc XYZ", fixed.lines[1].string(fixed));
+    // A byte of the correction goes back to the first glyph it covers.
+    const at: u32 = @intCast(std.mem.indexOf(u8, fixed.text, "XYZ").? + 1);
+    try testing.expectEqual(@as(?u32, 9), fixed.glyphAt(at));
+
+    // A piece that is not its patch's first says nothing.
+    var quiet = try splice(gpa, page, &.{.{ .hull = hull, .text = "" }});
+    defer quiet.deinit(gpa);
+    try testing.expectEqualStrings("abc def\nabc  def", quiet.text);
 }
 
 test "a drawn space is not doubled by an inserted one" {

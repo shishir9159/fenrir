@@ -670,6 +670,38 @@ test "s hides a selection under one patch, typed on the page, kept on enter and 
     try testing.expectEqual(@as(usize, 0), marks_.count());
 }
 
+test "the page's text reads the correction once it is kept, and the words under it no more" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try fixtures.sessionOf(gpa, fixtures.fakePages(&buf, 2), 1, 1000, 800);
+    defer fixtures.closeSession(&s);
+    try fixtures.putText(&s, 0, 3, 8);
+    const before = try gpa.dupe(u8, s.buffer(0).textMap(0).?.text);
+    defer gpa.free(before);
+
+    // The whole of the middle line, `V`, and a correction for it.
+    const v = s.view();
+    v.cursorTo(.{ .page = 0, .line = 1, .column = 0 }, s.buffer(0).textMap(0).?);
+    s.keymap.mode = .visual_line;
+    _ = s.apply(.enter_visual_line);
+    s.keymap.mode = .note;
+    _ = s.apply(.patch_selection);
+    for ("fixed") |ch| _ = s.apply(.{ .note_char = ch });
+    s.keymap.mode = .edit;
+    _ = s.apply(.note_commit);
+    marks.applyEffects(&s);
+
+    const map = s.buffer(0).textMap(0).?;
+    var lines = std.mem.splitScalar(u8, map.text, '\n');
+    _ = lines.next();
+    try testing.expectEqualStrings("fixed", lines.next().?);
+    // Undone, the page reads as printed again.
+    _ = s.apply(.undo);
+    _ = s.apply(.undo);
+    marks.applyEffects(&s);
+    try testing.expectEqualStrings(before, s.buffer(0).textMap(0).?.text);
+}
+
 test "the size steps in eighths of an octave" {
     try testing.expectEqual(@as(f32, 16), quantised(16));
     try testing.expectApproxEqAbs(@as(f32, 16), quantised(16.3), 1e-4);

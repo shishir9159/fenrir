@@ -130,8 +130,11 @@ pub fn clearSelection(s: *Session) void {
     s.drag = null;
 }
 
+/// Whether the selection is whole lines: visual line mode, or what it left
+/// behind -- for `m`, which ends in normal mode, and for `c` and `s`, which
+/// end in note mode before the selection is read.
 pub fn lineSelection(s: *const Session) bool {
-    return s.keymap.mode == .visual_line or (s.keymap.mode == .normal and s.last_visual_line);
+    return s.keymap.mode == .visual_line or ((s.keymap.mode == .normal or s.keymap.mode == .note) and s.last_visual_line);
 }
 
 /// What is selected, drawn the way the highlight `m` would make of it, so

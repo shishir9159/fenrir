@@ -21,6 +21,11 @@
 //! that a map built for the bottom window is already there when the top one
 //! asks. The cache is small and evicts the least recently asked for; a
 //! document's worth of maps would be tens of megabytes on a long paper.
+//!
+//! A map on a page with a patch is read corrected (`text.splice`): what
+//! `textMap` gives is the correction in place of the words under it, made
+//! again when the marks' revision moves (`splice`) and never per search or
+//! per frame.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -61,12 +66,26 @@ pub const Map = struct {
     page: u32 = no_page,
     used: u64 = 0,
     map: text.Page = .{},
+    /// `map` with the page's patches spliced in, when it has any.
+    read: text.Page = .{},
+    /// The marks' revision `read` was made at; zero for never.
+    at: u64 = 0,
 
     pub const no_page = std.math.maxInt(u32);
+
+    fn deinit(m: *Map, gpa: Allocator) void {
+        m.map.deinit(gpa);
+        m.read.deinit(gpa);
+    }
+
+    /// What the page says: corrected, when a patch is on it.
+    fn shown(m: Map) text.Page {
+        return if (m.read.boxes.len != 0) m.read else m.map;
+    }
 };
 
 pub fn deinit(b: *Buffer, gpa: Allocator) void {
-    for (&b.maps) |*m| m.map.deinit(gpa);
+    for (&b.maps) |*m| m.deinit(gpa);
     b.marks.deinit(gpa);
     gpa.free(b.path);
     b.* = .{};
@@ -80,9 +99,38 @@ pub fn textMap(b: *Buffer, page: u32) ?text.Page {
     for (&b.maps) |*m| {
         if (m.page != page) continue;
         m.used = b.clock;
-        return m.map;
+        return m.shown();
     }
     return null;
+}
+
+/// Splices the patches into every map whose page's patches may have
+/// changed since its text was read: once a frame, a compare a slot when
+/// nothing has.
+pub fn splice(b: *Buffer, gpa: Allocator) void {
+    for (&b.maps) |*m| {
+        if (m.page == Map.no_page or m.at == b.marks.revision) continue;
+        m.read.deinit(gpa);
+        m.read = (b.corrected(gpa, m.page, m.map) catch null) orelse .{};
+        m.at = b.marks.revision;
+    }
+}
+
+/// `map`, the text of `page`, with the page's patches spliced in, or null
+/// when there are none on it. For a page read for a search, which is not
+/// kept, as well as for the maps.
+pub fn corrected(b: *Buffer, gpa: Allocator, page: u32, map: text.Page) Allocator.Error!?text.Page {
+    var on: std.ArrayList(text.Patch) = .empty;
+    defer on.deinit(gpa);
+    for (b.marks.items()) |mk| {
+        if (mk.kind != .patch or mk.page != page) continue;
+        // The correction once, on the piece the patch begins with.
+        const first = b.marks.firstLine(gpa, mk.anchor);
+        const head = first != null and b.marks.items()[first.?].key == mk.key;
+        try on.append(gpa, .{ .hull = mk.hull(), .text = if (head) mk.text else "" });
+    }
+    if (on.items.len == 0 or map.isEmpty()) return null;
+    return try text.splice(gpa, map, on.items);
 }
 
 pub fn hasMap(b: Buffer, page: u32) bool {
@@ -96,7 +144,7 @@ pub fn hasMap(b: Buffer, page: u32) bool {
 /// that are not its pages any more.
 pub fn dropMaps(b: *Buffer, gpa: Allocator) void {
     for (&b.maps) |*m| {
-        m.map.deinit(gpa);
+        m.deinit(gpa);
         m.* = .{};
     }
 }
@@ -126,7 +174,7 @@ pub fn putMap(b: *Buffer, gpa: Allocator, page: u32, map: text.Page) void {
         }
     }
 
-    b.maps[chosen].map.deinit(gpa);
+    b.maps[chosen].deinit(gpa);
     b.maps[chosen] = .{ .page = page, .used = b.clock, .map = map };
 }
 

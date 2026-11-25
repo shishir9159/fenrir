@@ -802,7 +802,11 @@ pub fn collectPage(
         var map = finished.map orelse text.Page{};
         defer map.deinit(gpa);
         finished.map = null;
-        s.search.take(gpa, finished.job.page, map) catch {};
+        // Searched as corrected: a patch's words are found, and the words
+        // under it are not.
+        var read = s.buffer(finished.job.buffer).corrected(gpa, finished.job.page, map) catch null;
+        defer if (read) |*m| m.deinit(gpa);
+        s.search.take(gpa, finished.job.page, read orelse map) catch {};
         return null;
     }
 

@@ -631,6 +631,10 @@ pub fn undoMarks(s: *Session, forwards: bool) void {
 /// rather than one statement per keystroke inside the handler.
 pub fn applyEffects(s: *Session) void {
     writeEffects(s, false);
+    // And the text the pages are read as, which a patch made or undone
+    // has changed: a compare a map when nothing has.
+    var i: u32 = 0;
+    while (i < s.bufferCount()) : (i += 1) s.buffer(i).splice(s.gpa);
 }
 
 /// `:w`'s pass: what the library refused before is tried again even when
