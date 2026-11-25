@@ -337,8 +337,14 @@ fn setOf(fonts: *Fonts, page: ?*const Face, fallback: Fonts.FontId, cp: u21) Set
     return .{ .face = fallback, .glyph = glyph, .advance = (face.advance(glyph) orelse 0) * face.unitScale() };
 }
 
-/// The pieces of a patch, in reading order: the order its correction flows
-/// through them.
+/// The pieces of a patch, in the order its correction flows through them:
+/// the order they were made in, which is the selection's, column by column.
+///
+/// Not `Marks.readsBefore`, which goes by height: a selection from the foot
+/// of a left column into the top of the right would have its correction
+/// begin in the right column. The list keeps the order pieces were added,
+/// an undo puts one back where it was, and the library and the file give
+/// them back in it.
 fn piecesOf(b: *Buffer, anchor: u64, out: *[max_pieces]usize) []usize {
     var n: usize = 0;
     for (b.marks.items(), 0..) |m, i| {
@@ -346,13 +352,6 @@ fn piecesOf(b: *Buffer, anchor: u64, out: *[max_pieces]usize) []usize {
         out[n] = i;
         n += 1;
     }
-    const items = b.marks.items();
-    const order = struct {
-        fn lt(list: []const Marks.Mark, x: usize, y: usize) bool {
-            return Marks.readsBefore(list[x], list[y]);
-        }
-    }.lt;
-    std.mem.sort(usize, out[0..n], items, order);
     return out[0..n];
 }
 
@@ -376,42 +375,26 @@ fn laidFor(s: *Session, b: *Buffer, anchor: u64, text: []const u8, look: Look, k
     }
 
     // In points at the quantised size, so the lines break where the glyphs
-    // drawn at `px` end. A line is a fifth of the size under its baseline
-    // and three quarters over it, as `text.build` measures the passage's,
-    // so the first baseline is the first line's own.
+    // drawn at `px` end.
     const size = px / k;
-    const pitch = if (look.leading > 0) look.leading else size * 1.2;
+    var buf: [max_pieces]usize = undefined;
+    const pieces = piecesOf(b, anchor, &buf);
+    var shapes: [max_pieces]Hull = undefined;
+    for (pieces, shapes[0..pieces.len]) |i, *h| h.* = b.marks.items()[i].hull();
 
     const first: u32 = @intCast(s.patches.rows.items.len);
-    var at: usize = 0;
-    var buf: [max_pieces]usize = undefined;
-    for (piecesOf(b, anchor, &buf)) |i| {
-        const m = b.marks.items()[i];
-        const hull = m.hull();
-        var base = hull.box.max_y - 0.75 * size;
-        var row: u32 = 0;
-        // At least a row a piece, however short the piece, and then as
-        // many as fit above its foot.
-        while (row == 0 or base - 0.2 * size >= hull.box.min_y - 0.5) : ({
-            base -= pitch;
-            row += 1;
-        }) {
-            const upper = hull.span(@min(base + 0.75 * size, hull.box.max_y));
-            const lower = hull.span(@max(base - 0.2 * size, hull.box.min_y));
-            const left = @max(upper[0], lower[0]);
-            const width = @min(upper[1], lower[1]) - left;
-            // A row starts at a word, not at the space before it.
-            while (at < text.len and text[at] == ' ') at += 1;
-            const end = fit(c, page, fallbackFace(s), text, at, width / size);
-            s.patches.rows.append(s.gpa, .{
-                .piece = m.key,
-                .from = @intCast(at),
-                .to = @intCast(end),
-                .left = left,
-                .baseline = base,
-            }) catch return null;
-            at = end;
-        }
+    var laid_rows: std.ArrayList(hlidskjalf.patch.Row) = .empty;
+    defer laid_rows.deinit(s.gpa);
+    const widths: Widths = .{ .fonts = &c.fonts, .page = page, .fallback = fallbackFace(s) };
+    const at = hlidskjalf.patch.lay(s.gpa, shapes[0..pieces.len], text, size, look.leading, widths, &laid_rows) catch return null;
+    for (laid_rows.items) |r| {
+        s.patches.rows.append(s.gpa, .{
+            .piece = b.marks.items()[pieces[r.hull]].key,
+            .from = r.from,
+            .to = r.to,
+            .left = r.left,
+            .baseline = r.baseline,
+        }) catch return null;
     }
     const laid: Laid = .{
         .anchor = anchor,
@@ -426,28 +409,17 @@ fn laidFor(s: *Session, b: *Buffer, anchor: u64, text: []const u8, look: Look, k
     return laid;
 }
 
-/// Where a row that starts at `from` and is `width` ems wide ends: after the
-/// last word that fits, or in the middle of a word too long for any row.
-/// Always past `from` when there is text left, so a row too narrow for one
-/// letter still moves the text on.
-fn fit(c: anytype, page: ?*const Face, fallback: Fonts.FontId, text: []const u8, from: usize, width: f32) usize {
-    var pen: f32 = 0;
-    var at = from;
-    var last_space: ?usize = null;
-    while (at < text.len) {
-        const n = std.unicode.utf8ByteSequenceLength(text[at]) catch 1;
-        const end = @min(text.len, at + n);
-        const cp = std.unicode.utf8Decode(text[at..end]) catch ' ';
-        pen += setOf(&c.fonts, page, fallback, cp).advance;
-        if (pen > width and at > from) {
-            if (cp == ' ') return at;
-            return last_space orelse at;
-        }
-        if (cp == ' ') last_space = at;
-        at = end;
+/// What `patch.lay` measures a correction with: the page's widths where its
+/// font has the character, the interface's face's where it does not.
+const Widths = struct {
+    fonts: *Fonts,
+    page: ?*const Face,
+    fallback: Fonts.FontId,
+
+    pub fn advance(w: Widths, cp: u21) f32 {
+        return setOf(w.fonts, w.page, w.fallback, cp).advance;
     }
-    return at;
-}
+};
 
 // -- drawing it ---------------------------------------------------------------
 

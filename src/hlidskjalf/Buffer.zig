@@ -124,9 +124,12 @@ pub fn corrected(b: *Buffer, gpa: Allocator, page: u32, map: text.Page) Allocato
     defer on.deinit(gpa);
     for (b.marks.items()) |mk| {
         if (mk.kind != .patch or mk.page != page) continue;
-        // The correction once, on the piece the patch begins with.
-        const first = b.marks.firstLine(gpa, mk.anchor);
-        const head = first != null and b.marks.items()[first.?].key == mk.key;
+        // The correction once, on the piece the patch begins with: the
+        // first made, which is the order its correction runs in, and not
+        // the highest on the page.
+        const head = for (b.marks.items()) |other| {
+            if (other.anchor == mk.anchor and other.kind == .patch) break other.key == mk.key;
+        } else false;
         try on.append(gpa, .{ .hull = mk.hull(), .text = if (head) mk.text else "" });
     }
     if (on.items.len == 0 or map.isEmpty()) return null;

@@ -189,6 +189,79 @@ pub fn hulls(gpa: Allocator, lines: []const Line, whole: bool, out: *std.ArrayLi
     }
 }
 
+/// One line of a correction: which hull it is in, the bytes of the text it
+/// shows, and where it begins, in points.
+pub const Row = struct {
+    hull: u32,
+    from: u32,
+    to: u32,
+    left: f32,
+    baseline: f32,
+};
+
+/// Sets `text` through `pieces`, in the order given -- a patch's pieces in
+/// reading order -- a row a line, `leading` points apart, at `size` points.
+/// `widths` has `advance(cp) f32`, a character's width in ems. Appends the
+/// rows to `out` and returns how many bytes of the text they hold, which is
+/// less than all of it when the correction is longer than its patch has room
+/// for.
+///
+/// A line is a fifth of the size under its baseline and three quarters over
+/// it, as `text.build` measures the words the patch hides, so the first
+/// baseline is the first hidden line's own. Breaks fall after the last word
+/// that fits; a word too long for any row is broken where the row ends.
+///
+/// The one way a correction is laid, for the screen and for the PDF alike,
+/// so the two break their lines in one place.
+pub fn lay(gpa: Allocator, pieces: []const Hull, text: []const u8, size: f32, leading: f32, widths: anytype, out: *std.ArrayList(Row)) Allocator.Error!usize {
+    const pitch = if (leading > 0) leading else size * 1.2;
+    var at: usize = 0;
+    for (pieces, 0..) |h, i| {
+        var base = h.box.max_y - 0.75 * size;
+        var row: u32 = 0;
+        // At least a row a piece, however short the piece, and then as many
+        // as fit above its foot.
+        while (row == 0 or base - 0.2 * size >= h.box.min_y - 0.5) : ({
+            base -= pitch;
+            row += 1;
+        }) {
+            const upper = h.span(@min(base + 0.75 * size, h.box.max_y));
+            const lower = h.span(@max(base - 0.2 * size, h.box.min_y));
+            const left = @max(upper[0], lower[0]);
+            const width = @min(upper[1], lower[1]) - left;
+            // A row starts at a word, not at the space before it.
+            while (at < text.len and text[at] == ' ') at += 1;
+            const end = fit(text, at, width / size, widths);
+            try out.append(gpa, .{ .hull = @intCast(i), .from = @intCast(at), .to = @intCast(end), .left = left, .baseline = base });
+            at = end;
+        }
+    }
+    return at;
+}
+
+/// Where a row that starts at `from` and is `width` ems wide ends: after the
+/// last word that fits, or in the middle of a word too long for any row.
+/// Always past `from` when there is text left, so a row too narrow for one
+/// letter still moves the text on.
+fn fit(text: []const u8, from: usize, width: f32, widths: anytype) usize {
+    var pen: f32 = 0;
+    var at = from;
+    var last_space: ?usize = null;
+    while (at < text.len) {
+        const n = std.unicode.utf8ByteSequenceLength(text[at]) catch 1;
+        const end = @min(text.len, at + n);
+        const cp = std.unicode.utf8Decode(text[at..end]) catch ' ';
+        pen += widths.advance(cp);
+        if (pen > width and at > from) {
+            if (cp == ' ') return at;
+            return last_space orelse at;
+        }
+        if (cp == ' ') last_space = at;
+        at = end;
+    }
+    return at;
+}
+
 /// Whether a polygon turns the same way at every corner, or goes straight
 /// on: no reflex corner. A hull has none by construction, and this is the
 /// check that construction keeps.
@@ -326,6 +399,44 @@ fn holds(h: Hull, p: Point) bool {
     if (i.head > 0 and i.rise > 0 and (p.x - b.min_x) / i.head + (b.max_y - p.y) / i.rise < 1 - e) return false;
     if (i.tail > 0 and i.fall > 0 and (b.max_x - p.x) / i.tail + (p.y - b.min_y) / i.fall < 1 - e) return false;
     return true;
+}
+
+test "a correction is laid through its pieces in order, broken at words" {
+    const gpa = testing.allocator;
+    // Every character half an em: ten points of type sets two characters
+    // in ten points of row.
+    const half = struct {
+        fn advance(_: @This(), _: u21) f32 {
+            return 0.5;
+        }
+    }{};
+    const pieces = [_]Hull{
+        .{ .box = line(100, 676, 150, 700) },
+        .{ .page = 1, .box = line(100, 690, 200, 700) },
+    };
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(gpa);
+    const text = "one two three fours";
+    const laid = try lay(gpa, &pieces, text, 10, 12, half, &rows);
+
+    try testing.expectEqual(text.len, laid);
+    // Ten characters a row on the first piece, two rows; twenty on the
+    // second, one.
+    try testing.expectEqual(@as(usize, 3), rows.items.len);
+    try testing.expectEqualStrings("one two", text[rows.items[0].from..rows.items[0].to]);
+    try testing.expectEqualStrings("three", text[rows.items[1].from..rows.items[1].to]);
+    try testing.expectEqualStrings("fours", text[rows.items[2].from..rows.items[2].to]);
+    try testing.expectEqual(@as(u32, 1), rows.items[2].hull);
+    // The first baseline is the first line's own: three quarters of the
+    // size under the top.
+    try testing.expectEqual(@as(f32, 692.5), rows.items[0].baseline);
+    try testing.expectEqual(@as(f32, 680.5), rows.items[1].baseline);
+
+    // What does not fit is not laid.
+    rows.clearRetainingCapacity();
+    try testing.expectEqual(@as(usize, 14), try lay(gpa, pieces[0..1], "abc defghijklmnopqrstuvwxyz0123456789", 10, 12, half, &rows));
+    // And a word longer than its row is broken where the row ends.
+    try testing.expectEqual(@as(u32, 14), rows.items[1].to);
 }
 
 test "a hull is convex however ragged the lines it is made of" {
