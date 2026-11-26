@@ -21,6 +21,10 @@
 //! - `/Text` in reply to one of those through `/IRT`: a comment on it. A
 //!   thread is followed back to its first annotation, which is what every
 //!   comment in it is about.
+//! - `/FreeText` that fenrir wrote, by its name: a patch, its `/Rect` the
+//!   box and its `/Contents` what it says there. The shape of its hull is
+//!   fenrir's page data (`pieceData`), not anything an annotation holds.
+//!   Anybody else's `/FreeText` is a text box, and the interpreter draws it.
 //!
 //! Everything else -- links, form fields, stamps, a sticky note on its own --
 //! is not a mark, and the interpreter goes on drawing it. A note on its own
@@ -79,6 +83,40 @@ pub const Kind = enum {
     arrow,
     /// A comment on the first annotation of its thread.
     reply,
+    /// A correction set over the words it replaces: a `/FreeText` with an
+    /// opaque appearance.
+    patch,
+};
+
+/// A patch's hull, as the reader's `patch.Hull` has it: a box and the two
+/// corners it cuts off, which `write` draws.
+pub const Cut = struct {
+    box: Bounds,
+    head: f32 = 0,
+    tail: f32 = 0,
+    rise: f32 = 0,
+    fall: f32 = 0,
+
+    /// The six corners, clockwise from where the first line begins: the
+    /// same six as `hlidskjalf.patch.Hull`'s.
+    fn corners(c: Cut) [6][2]f32 {
+        const b = c.box;
+        return .{
+            .{ b.min_x + c.head, b.max_y }, .{ b.max_x, b.max_y },
+            .{ b.max_x, b.min_y + c.fall }, .{ b.max_x - c.tail, b.min_y },
+            .{ b.min_x, b.min_y },          .{ b.min_x, b.max_y - c.rise },
+        };
+    }
+};
+
+/// One line of a patch's correction, set: where its baseline begins, in the
+/// reader's space, and what goes between the brackets of its `TJ` -- the
+/// font's codes as hex strings, and a step of the pen for a space the font
+/// has no code for.
+pub const Run = struct {
+    x: f32,
+    y: f32,
+    codes: []const u8,
 };
 
 pub const Annot = struct {
@@ -101,6 +139,9 @@ pub const Annot = struct {
     width: f32 = 1,
     /// `/Contents`, as UTF-8.
     text: []const u8 = "",
+    /// For a patch being written: its hulls on this page, and its lines.
+    cuts: []const Cut = &.{},
+    runs: []const Run = &.{},
     /// The object it is, or null for one written straight into `/Annots`.
     /// What a save writes over to change it, keeping what answers it.
     ref: ?Ref = null,
@@ -173,7 +214,7 @@ pub fn read(arena: Allocator, doc: *Document, p: Page) Error![]const Annot {
             a.text = try outline.decode(arena, stringOf(doc, dict, "Contents"));
         }
         switch (kind) {
-            .highlight, .underline, .strikeout, .squiggly, .arrow => a.lines = try linesOf(arena, doc, dict, base),
+            .highlight, .underline, .strikeout, .squiggly, .arrow, .patch => a.lines = try linesOf(arena, doc, dict, base),
             .ink => {
                 a.paths = try pathsOf(arena, doc, dict, base);
                 a.width = widthOf(doc, dict);
@@ -226,6 +267,8 @@ fn roleOf(doc: *Document, annot: Dict, depth: u8) Error!?Kind {
         if (std.mem.eql(u8, subtype, m[0])) return m[1];
     }
     if (std.mem.eql(u8, subtype, "Ink")) return .ink;
+    // Only fenrir's: anybody else's is a text box, drawn as it is.
+    if (std.mem.eql(u8, subtype, "FreeText")) return if (fenrirNamed(stringOf(doc, annot, "NM"))) .patch else null;
     if (std.mem.eql(u8, subtype, "Line")) {
         return if (annot.get("QuadPoints") != null) .arrow else null;
     }
@@ -240,6 +283,17 @@ fn roleOf(doc: *Document, annot: Dict, depth: u8) Error!?Kind {
     if (depth == max_hops) return null;
     const parent = (try doc.get(annot, "IRT") orelse return null).asDict() orelse return null;
     return if (try roleOf(doc, parent, depth + 1) != null) .reply else null;
+}
+
+/// Whether `/NM` is one fenrir gives: `f` and a base-36 number, as Mímir's
+/// `makeName` writes it. The reader's question everywhere else, asked here
+/// because whether a `/FreeText` is a patch decides who draws it.
+fn fenrirNamed(nm: []const u8) bool {
+    if (nm.len < 2 or nm.len > 14 or nm[0] != 'f' or nm[1] == '0') return false;
+    for (nm[1..]) |c| {
+        if (!std.ascii.isDigit(c) and !std.ascii.isLower(c)) return false;
+    }
+    return true;
 }
 
 /// The object number a reference names, or zero for anything else.
@@ -378,11 +432,20 @@ pub const Written = struct {
     /// space: the arrow stops short of them rather than of the mark, which
     /// may begin mid-line. Null where the words are not known.
     start: ?f32 = null,
+    /// For a patch, what its runs are set in.
+    type: Type = .{},
+};
+
+/// The font a patch is set in: the page's own, by the object its glyphs
+/// name, or, with none, Helvetica, which this save writes once.
+pub const Type = struct {
+    font: ?Ref = null,
+    size: f32 = 10,
 };
 
 pub const WriteError = Writer.Error || error{
-    /// A markup or an arrow with no line, ink with no path, or a reply with
-    /// no line to put its icon at.
+    /// A markup or an arrow with no line, ink with no path, a reply with no
+    /// line to put its icon at, or a patch with no hull.
     NothingToDraw,
 };
 
@@ -407,6 +470,8 @@ pub const Appearances = struct {
     resources: ?Ref = null,
     /// By `keyOf`.
     forms: std.AutoHashMapUnmanaged(u32, Ref) = .empty,
+    /// The Helvetica a patch falls back to, once one has.
+    helvetica: ?Ref = null,
 
     pub fn deinit(ap: *Appearances, gpa: Allocator) void {
         ap.forms.deinit(gpa);
@@ -810,9 +875,65 @@ fn drawMarkup(c: *Content, kind: Kind, lines: []const Bounds, rgb: Rgb) Io.Write
             try c.op("1 j");
             for (lines) |l| try zigzag(c, l);
         },
-        .ink, .arrow, .reply => unreachable,
+        .ink, .arrow, .reply, .patch => unreachable,
     }
     return box;
+}
+
+/// A patch: its hulls filled with paper, tinted a quarter of the way to its
+/// colour as the reader tints it, and its runs set over them, clipped to
+/// them. Exact in every reader -- a content stream has no axis-aligned
+/// rule, so the hexagon is a path -- where fenrir's own overlay needs its
+/// rows and wedges. Returns the box it covers.
+fn drawPatch(c: *Content, cuts: []const Cut, runs: []const Run, size: f32, rgb: Rgb) Io.Writer.Error!Bounds {
+    var box: Bounds = .empty;
+    try c.op("q");
+    try c.fill(wash(rgb, 0.25));
+    for (cuts) |cut| {
+        try hullPath(c, cut);
+        box = box.unionWith(cut.box);
+    }
+    try c.op("f Q q");
+    for (cuts) |cut| try hullPath(c, cut);
+    try c.op("W n BT /F");
+    try c.at(size);
+    try c.op("Tf 0 g");
+    for (runs) |r| {
+        try c.op("1 0 0 1");
+        try c.at(r.x);
+        try c.at(r.y);
+        try c.op("Tm [");
+        try c.out.writer.writeAll(r.codes);
+        try c.out.writer.writeAll("] TJ");
+    }
+    try c.op("ET Q");
+    return box;
+}
+
+fn hullPath(c: *Content, cut: Cut) Io.Writer.Error!void {
+    for (cut.corners(), 0..) |p, i| {
+        try c.at(p[0]);
+        try c.at(p[1]);
+        try c.op(if (i == 0) "m" else "l");
+    }
+    try c.op("h");
+}
+
+/// The Helvetica a patch falls back to: not embedded, WinAnsi, written once
+/// a save. fenrir has no base-14 metrics, so this is a fallback for what the
+/// page's own font cannot set and never the default.
+fn helvetica(ap: *Appearances, w: *Writer) WriteError!Ref {
+    if (ap.helvetica) |r| return r;
+    const a = w.allocator();
+    var font: Dict = .empty;
+    try font.put(a, "Type", .{ .name = "Font" });
+    try font.put(a, "Subtype", .{ .name = "Type1" });
+    try font.put(a, "BaseFont", .{ .name = "Helvetica" });
+    try font.put(a, "Encoding", .{ .name = "WinAnsiEncoding" });
+    const ref: Ref = .{ .num = w.fresh(), .gen = 0 };
+    try w.put(ref.num, .{ .dict = font });
+    ap.helvetica = ref;
+    return ref;
 }
 
 /// A ceiling on one squiggle's corners: a line a few metres long.
@@ -897,6 +1018,7 @@ pub fn write(w: *Writer, ap: *Appearances, p: Page, a: Annot, written: Written) 
         .ink => "Ink",
         .arrow => "Line",
         .reply => "Text",
+        .patch => "FreeText",
     } });
     // Filled in below, once the drawing says how much it covers.
     try d.put(arena, "Rect", .null);
@@ -960,6 +1082,38 @@ pub fn write(w: *Writer, ap: *Appearances, p: Page, a: Annot, written: Written) 
             if (a.lines.len == 0) return error.NothingToDraw;
             break :blk .{ .box = noteBox(a.lines[0]), .form = try ap.form(w, .note, rgb, .none) };
         },
+        // The one appearance never shared: its hull differs every time.
+        .patch => blk: {
+            if (a.cuts.len == 0) return error.NothingToDraw;
+            const font: Ref = written.type.font orelse try helvetica(ap, w);
+            var fonts: Dict = .empty;
+            try fonts.put(arena, "F", .{ .ref = font });
+            var resources: Dict = .empty;
+            try resources.put(arena, "Font", .{ .dict = fonts });
+            // What a reader that sets the text again itself is told: the
+            // same font, at the same size, in black.
+            try d.put(arena, "DR", .{ .dict = resources });
+            var da: Io.Writer.Allocating = .init(arena);
+            try da.writer.writeAll("/F ");
+            try decimal(&da.writer, written.type.size, 100);
+            try da.writer.writeAll(" Tf 0 g");
+            try d.put(arena, "DA", .{ .string = da.written() });
+
+            const box = try drawPatch(&c, a.cuts, a.runs, written.type.size, rgb);
+            var form: Dict = .empty;
+            try form.put(arena, "Subtype", .{ .name = "Form" });
+            try form.put(arena, "BBox", .{ .array = try boxOf(arena, box) });
+            if (p.rotate != .none) {
+                const m = turnMatrix(p.rotate);
+                const matrix = try arena.alloc(Object, 6);
+                for (matrix, [6]i8{ m[0], m[1], m[2], m[3], 0, 0 }) |*slot, v| slot.* = .{ .integer = v };
+                try form.put(arena, "Matrix", .{ .array = matrix });
+            }
+            try form.put(arena, "Resources", .{ .dict = resources });
+            const ref: Ref = .{ .num = w.fresh(), .gen = 0 };
+            try w.putContent(ref.num, form, c.out.written());
+            break :blk .{ .box = box, .form = ref };
+        },
     };
     try d.put(arena, "Rect", .{ .array = try rectOf(arena, back, drawn.box) });
 
@@ -981,6 +1135,21 @@ pub fn write(w: *Writer, ap: *Appearances, p: Page, a: Annot, written: Written) 
     return ref;
 }
 
+/// The page data fenrir keeps on `p`: the `/Private` of its `/PieceInfo
+/// /Fenrir`, or null. See `hlidskjalf.pagedata` for what it says.
+pub fn pieceData(doc: *Document, p: Page) ?[]const u8 {
+    const info = ((doc.get(p.dict, "PieceInfo") catch return null) orelse return null).asDict() orelse return null;
+    const ours = ((doc.get(info, "Fenrir") catch return null) orelse return null).asDict() orelse return null;
+    const private = (doc.get(ours, "Private") catch return null) orelse return null;
+    return private.asString();
+}
+
+/// What a save puts in a page's data: the string, and when.
+pub const Piece = struct {
+    private: []const u8,
+    when: i64,
+};
+
 /// Puts `refs` on `p`'s `/Annots`, after what is there, and takes `drop`
 /// off it. Once a page a save: a second call reads the list as the file
 /// has it, not as the first left it.
@@ -988,30 +1157,62 @@ pub fn write(w: *Writer, ap: *Appearances, p: Page, a: Annot, written: Written) 
 /// The first time, the list becomes an object of its own and the page names
 /// it, so that every later save rewrites a list a few bytes an annotation
 /// long and not the page, whose dictionary can be long.
-pub fn attach(w: *Writer, p: Page, refs: []const Ref, drop: []const Ref) Writer.Error!void {
-    if (refs.len == 0 and drop.len == 0) return;
+///
+/// `piece` is fenrir's page data, kept the same way: an object of its own
+/// the page names under `/PieceInfo /Fenrir`, with the page's
+/// `/LastModified` beside it the first time, as §14.5 asks of the one with
+/// the other. A later save rewrites that object alone. The page itself is
+/// written once a save at most, with everything it gains.
+pub fn attach(w: *Writer, p: Page, refs: []const Ref, drop: []const Ref, piece: ?Piece) Writer.Error!void {
     const a = w.allocator();
-    const old = try p.annotations(w.doc);
-    var list: std.ArrayList(Object) = try .initCapacity(a, old.len + refs.len);
-    for (old) |o| {
-        const r = o.asRef() orelse {
-            list.appendAssumeCapacity(o);
-            continue;
-        };
-        for (drop) |d| {
-            if (d.num == r.num) break;
-        } else list.appendAssumeCapacity(o);
-    }
-    for (refs) |r| list.appendAssumeCapacity(.{ .ref = r });
+    var page: ?Dict = null;
 
-    if (p.dict.get("Annots")) |held| {
-        if (held.asRef()) |own| return w.put(own.num, .{ .array = list.items });
+    if (piece) |data| {
+        var ours: Dict = .empty;
+        try ours.put(a, "LastModified", .{ .string = try dateOf(a, data.when) });
+        try ours.put(a, "Private", .{ .string = data.private });
+        const info = (try w.doc.get(p.dict, "PieceInfo")) orelse Object.null_object;
+        const held: ?Ref = if (info.asDict()) |d| (if (d.get("Fenrir")) |f| f.asRef() else null) else null;
+        if (held) |own| {
+            try w.put(own.num, .{ .dict = ours });
+        } else {
+            const num = w.fresh();
+            try w.put(num, .{ .dict = ours });
+            // Another program's entries in it stay.
+            var keep: Dict = if (info.asDict()) |d| try d.clone(a) else .empty;
+            try keep.put(a, "Fenrir", .{ .ref = .{ .num = num, .gen = 0 } });
+            var changed = try p.dict.clone(a);
+            try changed.put(a, "PieceInfo", .{ .dict = keep });
+            try changed.put(a, "LastModified", .{ .string = try dateOf(a, data.when) });
+            page = changed;
+        }
     }
-    const num = w.fresh();
-    try w.put(num, .{ .array = list.items });
-    var page = try p.dict.clone(a);
-    try page.put(a, "Annots", .{ .ref = .{ .num = num, .gen = 0 } });
-    try w.put(p.ref.num, .{ .dict = page });
+
+    if (refs.len != 0 or drop.len != 0) {
+        const old = try p.annotations(w.doc);
+        var list: std.ArrayList(Object) = try .initCapacity(a, old.len + refs.len);
+        for (old) |o| {
+            const r = o.asRef() orelse {
+                list.appendAssumeCapacity(o);
+                continue;
+            };
+            for (drop) |d| {
+                if (d.num == r.num) break;
+            } else list.appendAssumeCapacity(o);
+        }
+        for (refs) |r| list.appendAssumeCapacity(.{ .ref = r });
+
+        const held: ?Ref = if (p.dict.get("Annots")) |v| v.asRef() else null;
+        if (held) |own| {
+            try w.put(own.num, .{ .array = list.items });
+        } else {
+            const num = w.fresh();
+            try w.put(num, .{ .array = list.items });
+            if (page == null) page = try p.dict.clone(a);
+            try page.?.put(a, "Annots", .{ .ref = .{ .num = num, .gen = 0 } });
+        }
+    }
+    if (page) |d| try w.put(p.ref.num, .{ .dict = d });
 }
 
 // -- tests ------------------------------------------------------------------
@@ -1258,7 +1459,7 @@ test "a line of one colour shares a form, and several lines draw their own" {
         try write(&w, &ap, page, .{ .kind = .highlight, .lines = &two, .color = yellow }, .{}),
         try write(&w, &ap, page, .{ .kind = .underline, .lines = &one, .color = yellow }, .{}),
     };
-    try attach(&w, page, &refs, &.{});
+    try attach(&w, page, &refs, &.{}, null);
     const update = try w.finish(.{});
     defer testing.allocator.free(update);
 
@@ -1298,7 +1499,7 @@ test "what is written is drawn under its words, the right way up on a turned pag
     // Twelve points tall, so the underline is one.
     const line = [_]Bounds{.fromRect(20, 300, 140, 312)};
     const ref = try write(&w, &ap, page, .{ .kind = .underline, .lines = &line }, .{});
-    try attach(&w, page, &.{ref}, &.{});
+    try attach(&w, page, &.{ref}, &.{}, null);
     const update = try w.finish(.{});
     defer testing.allocator.free(update);
 
@@ -1345,7 +1546,7 @@ test "ink, an arrow and a reply come back as they went, with who and when" {
         try write(&w, &ap, page, .{ .kind = .ink, .paths = &paths, .width = 2.5, .color = green }, said),
         try write(&w, &ap, page, .{ .kind = .reply, .lines = &words, .name = "fa", .text = "na\u{ef}ve \u{2192} yes" }, .{ .answers = anchor }),
     };
-    try attach(&w, page, &refs, &.{});
+    try attach(&w, page, &refs, &.{}, null);
     const update = try w.finish(.{});
     defer testing.allocator.free(update);
 
@@ -1393,7 +1594,7 @@ test "a later save names the forms the file has, and only fenrir's" {
     try ap.adopt(testing.allocator, &doc, page);
     try testing.expectEqual(@as(u32, 0), ap.forms.count());
     const first = try write(&w, &ap, page, .{ .kind = .highlight, .lines = &line, .color = yellow }, .{});
-    try attach(&w, page, &.{first}, &.{});
+    try attach(&w, page, &.{first}, &.{}, null);
     const one = try w.finish(.{});
     defer testing.allocator.free(one);
     try testing.expect(std.mem.indexOf(u8, one, "/Subtype/Form") != null);
@@ -1409,7 +1610,7 @@ test "a later save names the forms the file has, and only fenrir's" {
     try testing.expectEqual(@as(u32, 1), later.forms.count());
     try testing.expect(later.resources != null);
     const second = try write(&again, &later, same, .{ .kind = .highlight, .lines = &line, .color = yellow }, .{});
-    try attach(&again, same, &.{second}, &.{});
+    try attach(&again, same, &.{second}, &.{}, null);
     const two = try again.finish(.{});
     defer testing.allocator.free(two);
     // Nothing drawn again: the second save carries no form at all.

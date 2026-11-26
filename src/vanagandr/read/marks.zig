@@ -1084,11 +1084,30 @@ pub fn readAnnots(s: *Session, index: u32, already: ?[]const []const fenrir.anno
 
     // What a reload takes away and reads again.
     const taken: ?*std.AutoHashMapUnmanaged(u64, void) = if (index < s.disks.items.len) &s.disks.items[index].taken else null;
+    var patches: Patches = .{};
     for (lists, 0..) |list, page| {
         if (list.len == 0) continue;
-        takeAnnots(s, a, b, @intCast(page), list, &held, taken, &named) catch return;
+        takeAnnots(s, a, b, @intCast(page), list, &held, taken, &named, &patches) catch return;
     }
+    // A patch's annotations each say the part of it their page shows; the
+    // reader holds the whole on every piece.
+    for (patches.texts.keys(), patches.texts.values()) |anchor, said| b.marks.adoptText(anchor, said.items) catch return;
+    if (patches.boxed != 0) s.say("{s}: {d} patch{s} lost {s} shape to another program's save -- drawn as {s}", .{
+        b.title,
+        patches.boxed,
+        if (patches.boxed == 1) "" else "es",
+        if (patches.boxed == 1) "its" else "their",
+        if (patches.boxed == 1) "a box" else "boxes",
+    });
 }
+
+/// What reading a file's patches gathers across its pages.
+const Patches = struct {
+    /// Each patch's correction, its pages' parts in order.
+    texts: std.AutoArrayHashMapUnmanaged(u64, std.ArrayList(u8)) = .empty,
+    /// How many came with no page data to say their shape.
+    boxed: usize = 0,
+};
 
 /// Names given to annotations that came with none, by page and shape.
 const Named = std.AutoHashMapUnmanaged(struct { u32, u64 }, u64);
@@ -1245,7 +1264,15 @@ fn takeAnnots(
     held: *const Held,
     taken: ?*std.AutoHashMapUnmanaged(u64, void),
     named: *const Named,
+    patches: *Patches,
 ) Allocator.Error!void {
+    // The shapes of the page's patches, which fenrir keeps beside the
+    // annotations. What this build cannot read leaves them boxes.
+    const data: ?hlidskjalf.pagedata.Data = if (page < b.pages.len)
+        (if (fenrir.annots.pieceData(b.doc, b.pages[page])) |bytes| (hlidskjalf.pagedata.decode(a, bytes) catch null) else null)
+    else
+        null;
+
     // A name the page gives twice names neither: §12.5.2 makes `/NM` the
     // page's own, and two annotations under one are two things it cannot
     // tell apart. Both are taken as having none.
@@ -1271,12 +1298,40 @@ fn takeAnnots(
             anchor.* = null;
             continue;
         }
-        // The lines and the note apart: either may be the library's.
+        // The lines and the note apart: either may be the library's. A
+        // patch's text is what it says, never a note on it.
         const lines = !held.anchors.contains(n);
-        const note = annot.text.len != 0 and !held.comments.contains(n);
+        const note = annot.kind != .patch and annot.text.len != 0 and !held.comments.contains(n);
         if (!lines and !note) continue;
 
         if (lines) switch (annot.kind) {
+            .patch => {
+                const own: hlidskjalf.pagedata.Name = if (fenrirName(annot.name)) |k| .{ .fenrir = k } else .{ .other = annot.name };
+                const rect = if (annot.lines.len != 0) annot.lines[0] else continue;
+                var shaped = false;
+                if (data) |d| for (d.patches) |pd| {
+                    const r = d.references[pd.ref];
+                    if (r.step != 0 or !r.name.eql(own)) continue;
+                    shaped = true;
+                    _ = try b.marks.add(s.gpa, .{
+                        .kind = .patch,
+                        .page = page,
+                        .box = pd.box orelse rect,
+                        .insets = .{ .head = pd.head, .tail = pd.tail, .rise = pd.rise, .fall = pd.fall },
+                        .color = annot.color orelse patch_colour,
+                        .text = annot.text,
+                        .anchor = n,
+                    }, true);
+                };
+                if (!shaped) {
+                    patches.boxed += 1;
+                    _ = try b.marks.add(s.gpa, .{ .kind = .patch, .page = page, .box = rect, .color = annot.color orelse patch_colour, .text = annot.text, .anchor = n }, true);
+                }
+                const got = try patches.texts.getOrPut(a, n);
+                if (!got.found_existing) got.value_ptr.* = .empty;
+                if (got.value_ptr.items.len != 0 and annot.text.len != 0) try got.value_ptr.append(a, ' ');
+                try got.value_ptr.appendSlice(a, annot.text);
+            },
             .ink => for (annot.paths) |path| {
                 _ = try b.marks.add(s.gpa, .{
                     .kind = .ink,
@@ -1323,7 +1378,7 @@ fn styleOfAnnot(kind: fenrir.annots.Kind) Marks.Style {
         .strikeout => .strikeout,
         .squiggly => .squiggly,
         .arrow => .arrow,
-        .ink, .reply => unreachable,
+        .ink, .reply, .patch => unreachable,
     };
 }
 

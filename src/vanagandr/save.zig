@@ -37,7 +37,11 @@ const Io = std.Io;
 const fenrir = @import("fenrir");
 
 const annots = fenrir.annots;
+const hlidskjalf = fenrir.hlidskjalf;
+const pagedata = hlidskjalf.pagedata;
 const Document = fenrir.Document;
+const Font = fenrir.content.Font;
+const glyphmod = @import("glyphs.zig");
 const Library = fenrir.mimir.Library;
 const Writer = fenrir.Writer;
 const Bounds = fenrir.gelgja.Bounds;
@@ -68,6 +72,8 @@ pub const Piece = struct {
     paths: []const []const Point = &.{},
     /// Where the words of an arrow's first line begin; see `annots.Written`.
     start: ?f32 = null,
+    /// A patch's hulls on the page, in the order its correction runs.
+    cuts: []const annots.Cut = &.{},
 };
 
 /// An anchor as the library holds it.
@@ -79,7 +85,22 @@ pub const Anchor = struct {
     /// The first comment on it, which is its `/Contents`; null keeps what
     /// the file says, and empty says nothing.
     note: ?[]const u8 = null,
+    /// A patch's correction: the whole of it, which the save lays through
+    /// its pieces.
+    correction: []const u8 = "",
     pieces: []const Piece,
+};
+
+/// Where a save says which patch it could not set in its page's own type,
+/// and the character that stopped it: the status line names both.
+pub const Said = struct {
+    name: [Library.name_len]u8 = undefined,
+    len: u8 = 0,
+    cp: u21 = 0,
+
+    pub fn patch(s: *const Said) []const u8 {
+        return s.name[0..s.len];
+    }
 };
 
 /// A comment that is not its anchor's first: a reply to the anchor's
@@ -113,6 +134,11 @@ pub const Plan = struct {
     /// `/T`, and `/M` in seconds since 1970, on everything written.
     author: []const u8 = "",
     when: i64 = 0,
+    /// The highest name the document has handed out, which page data
+    /// carries.
+    named: u64 = 0,
+    /// Told of a patch set in Helvetica, when there is somewhere to tell.
+    said: ?*Said = null,
 
     pub fn isEmpty(p: Plan) bool {
         return p.anchors.len == 0 and p.notes.len == 0 and p.replies.len == 0 and p.drops.len == 0;
@@ -136,6 +162,8 @@ pub fn planOf(a: Allocator, lib: Library, path: []const u8) Library.Error!Plan {
     defer lib.freeGones(gone, gone.len);
     const named = try lib.namings(path);
     defer lib.freeNamings(named, named.len);
+    const patched = try lib.patches(path);
+    defer lib.freePatches(patched, patched.len);
 
     var made: std.StringArrayHashMapUnmanaged(Building) = .empty;
     for (rows) |r| {
@@ -149,6 +177,21 @@ pub fn planOf(a: Allocator, lib: Library, path: []const u8) Library.Error!Plan {
         b.width = if (k.width > 0) k.width else default_pen_width;
         const path_points = try a.dupe(Point, k.points);
         try (try b.paths(a, k.page)).append(a, path_points);
+    }
+
+    // A patch's pieces in the order their rows were made, which is the
+    // order its correction runs through them.
+    for (patched) |p| {
+        const b = try building(a, &made, p.anchor, .patch, p.page, named);
+        if (b.color == null) b.color = Library.parseColor(p.color);
+        b.correction = try a.dupe(u8, p.text);
+        try (try b.cuts(a, p.page)).append(a, .{
+            .box = .fromRect(p.x0, p.y0, p.x1, p.y1),
+            .head = p.head,
+            .tail = p.tail,
+            .rise = p.rise,
+            .fall = p.fall,
+        });
     }
 
     var notes: std.ArrayList(Note) = .empty;
@@ -184,7 +227,7 @@ pub fn planOf(a: Allocator, lib: Library, path: []const u8) Library.Error!Plan {
 
     const anchors = try a.alloc(Anchor, made.count());
     for (made.values(), anchors) |*b, *out| out.* = try b.finish(a);
-    return .{ .anchors = anchors, .notes = notes.items, .replies = replies.items, .drops = drops.items };
+    return .{ .anchors = anchors, .notes = notes.items, .replies = replies.items, .drops = drops.items, .named = try lib.highestName(path) };
 }
 
 /// An anchor being gathered out of its rows.
@@ -194,12 +237,18 @@ const Building = struct {
     color: ?Color = null,
     width: f32 = 0,
     note: ?[]const u8 = null,
+    correction: []const u8 = "",
     pages: std.AutoArrayHashMapUnmanaged(u32, Gathered) = .empty,
 
     const Gathered = struct {
         lines: std.ArrayList(Bounds) = .empty,
         paths: std.ArrayList([]const Point) = .empty,
+        cuts: std.ArrayList(annots.Cut) = .empty,
     };
+
+    fn cuts(b: *Building, a: Allocator, page: u32) Allocator.Error!*std.ArrayList(annots.Cut) {
+        return &(try b.pages.getOrPutValue(a, page, .{})).value_ptr.cuts;
+    }
 
     fn lines(b: *Building, a: Allocator, page: u32) Allocator.Error!*std.ArrayList(Bounds) {
         return &(try b.pages.getOrPutValue(a, page, .{})).value_ptr.lines;
@@ -226,10 +275,10 @@ const Building = struct {
         for (keys, pieces) |page, *p| {
             const g = b.pages.getPtr(page).?;
             std.mem.sort(Bounds, g.lines.items, {}, Order.line);
-            p.* = .{ .page = page, .lines = g.lines.items, .paths = g.paths.items };
+            p.* = .{ .page = page, .lines = g.lines.items, .paths = g.paths.items, .cuts = g.cuts.items };
         }
         b.where.page = keys[0];
-        return .{ .where = b.where, .kind = b.kind, .color = b.color, .width = b.width, .note = b.note, .pieces = pieces };
+        return .{ .where = b.where, .kind = b.kind, .color = b.color, .width = b.width, .note = b.note, .correction = b.correction, .pieces = pieces };
     }
 };
 
@@ -297,8 +346,14 @@ pub fn update(gpa: Allocator, doc: *Document, plan: Plan, seed: []const u8) Erro
     var edits: Edits = .{};
     // What each anchor written here begins with, for its replies.
     var targets: std.StringHashMapUnmanaged(Target) = .empty;
+    // The hulls of the patches written, by page, for its page data.
+    var hulls: std.AutoArrayHashMapUnmanaged(u32, std.ArrayList(Hulled)) = .empty;
 
     for (plan.anchors) |an| {
+        if (an.kind == .patch) {
+            try writePatch(a, &w, &ap, list, &file, &edits, &hulls, an, plan);
+            continue;
+        }
         var found = try file.find(a, an.where);
         var first: ?Target = null;
         for (an.pieces, 0..) |piece, i| {
@@ -361,13 +416,283 @@ pub fn update(gpa: Allocator, doc: *Document, plan: Plan, seed: []const u8) Erro
         }
     }
 
+    // Every page whose patches changed gets its page data again, and every
+    // page whose list did gets its list.
+    for (hulls.keys()) |page| _ = try edits.pages.getOrPutValue(a, page, .{});
     for (edits.pages.keys(), edits.pages.values()) |page, *e| {
-        try annots.attach(&w, list[page], e.add.items, e.drop.items);
+        const piece = try pieceOf(a, w.doc, list[page], page, &file, &edits, hulls.get(page), plan);
+        try annots.attach(&w, list[page], e.add.items, e.drop.items, piece);
         for (e.drop.items) |ref| {
             if (!edits.written.contains(ref.num)) try w.free(ref.num);
         }
     }
     return w.finish(.{ .seed = seed });
+}
+
+// -- patches ------------------------------------------------------------------
+
+/// A hull of a patch written by this save, and the name of its annotation.
+const Hulled = struct { name: []const u8, cut: annots.Cut, own_box: bool };
+
+/// The type a patch is set in: the page's own font, at the size of the
+/// first glyph it hides, with the passage's leading, found by reading the
+/// page as the reader does; null for a patch over no text.
+const Lettering = struct {
+    font: Ref,
+    size: f32,
+    leading: f32,
+    letters: []const Font.Letter,
+};
+
+fn letteringOf(a: Allocator, doc: *Document, p: fenrir.Page, hull: hlidskjalf.patch.Hull) Allocator.Error!?Lettering {
+    var result = fenrir.content.page(a, doc, p, .{ .annotations = false }) catch return null;
+    defer result.deinit(a);
+    var map = try hlidskjalf.text.build(a, result.list);
+    defer map.deinit(a);
+    for (map.boxes, 0..) |g, i| {
+        if (g.space or g.turn != .none or g.font == 0) continue;
+        if (!hlidskjalf.text.under(hull, g)) continue;
+        const dict = (doc.fetch(.{ .num = g.font, .gen = 0 }) catch return null).asDict() orelse return null;
+        const font = Font.load(a, doc, dict, g.font) catch return null;
+        const size = g.box.height() / 0.95;
+        var leading: f32 = 0;
+        const line = map.lineOf(@intCast(i));
+        if (line + 1 < map.lines.len and map.lines[line + 1].column == map.lines[line].column) {
+            const gap = map.lines[line].baseline - map.lines[line + 1].baseline;
+            if (gap > size and gap < size * 3) leading = gap;
+        }
+        return .{ .font = .{ .num = g.font, .gen = 0 }, .size = size, .leading = leading, .letters = try drawable(a, doc, g.font, try font.letters(a)) };
+    }
+    return null;
+}
+
+/// The letters of `letters` the font's program has a glyph for, when it
+/// embeds one: a subset holds only what its pages used, and its encoding
+/// still names a code for the rest, which another reader sets as nothing --
+/// an apostrophe typed into a TeX paper's patch came out a gap. A font with
+/// no program is the reader's to substitute, and keeps them all.
+fn drawable(a: Allocator, doc: *Document, object: u32, letters: []Font.Letter) Allocator.Error![]Font.Letter {
+    var cache: glyphmod.Cache = .init(a);
+    defer cache.deinit();
+    const set = (glyphmod.lettering(a, doc, null, &cache, object) catch return letters) orelse return letters;
+    var kept: usize = 0;
+    for (letters) |l| {
+        if (set.find(l.cp) == null) continue;
+        letters[kept] = l;
+        kept += 1;
+    }
+    return letters[0..kept];
+}
+
+/// Helvetica's letters, for a patch its page's font cannot set: WinAnsi,
+/// and half an em each, fenrir having no base-14 metrics.
+fn helveticaLetters(a: Allocator) Allocator.Error![]Font.Letter {
+    const helv: Font = .{ .base_encoding = .win_ansi, .widths_assumed = true };
+    return helv.letters(a);
+}
+
+/// How wide a space a font has no code for is set, in ems: TeX's fonts draw
+/// none, and a correction in one is spaced by moving the pen.
+const space_width: f32 = 0.33;
+
+const Widths = struct {
+    letters: []const Font.Letter,
+
+    pub fn advance(w: Widths, cp: u21) f32 {
+        if (Font.letterFor(w.letters, cp)) |l| return l.advance;
+        return if (cp == ' ') space_width else 0.5;
+    }
+};
+
+/// The first character of `text` that `letters` cannot set, other than a
+/// space, which the pen can make; null when there is none.
+fn unset(letters: []const Font.Letter, text: []const u8) ?u21 {
+    var it = (std.unicode.Utf8View.init(text) catch return '?').iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp != ' ' and Font.letterFor(letters, cp) == null) return cp;
+    }
+    return null;
+}
+
+/// One row as what goes between a `TJ`'s brackets: each run of codes as a
+/// hex string, and a space the font has no code for as a step of the pen.
+fn tjOf(a: Allocator, letters: []const Font.Letter, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var open = false;
+    var it = (std.unicode.Utf8View.init(text) catch return "").iterator();
+    while (it.nextCodepoint()) |cp| {
+        const l = Font.letterFor(letters, cp) orelse {
+            if (open) try out.append(a, '>');
+            open = false;
+            if (cp == ' ') try out.print(a, " -{d} ", .{@as(u32, @intFromFloat(space_width * 1000))});
+            continue;
+        };
+        if (!open) try out.append(a, '<');
+        open = true;
+        var k: u8 = l.len;
+        while (k > 0) {
+            k -= 1;
+            try out.print(a, "{x:0>2}", .{@as(u8, @truncate(l.code >> @intCast(8 * k)))});
+        }
+    }
+    if (open) try out.append(a, '>');
+    return out.items;
+}
+
+/// One patch: its correction laid through its hulls on every page, and one
+/// `/FreeText` a page, written over the file's where the file has one.
+fn writePatch(
+    a: Allocator,
+    w: *Writer,
+    ap: *annots.Appearances,
+    list: []const fenrir.Page,
+    file: *const Index,
+    edits: *Edits,
+    hulls: *std.AutoArrayHashMapUnmanaged(u32, std.ArrayList(Hulled)),
+    an: Anchor,
+    plan: Plan,
+) Error!void {
+    var shapes: std.ArrayList(hlidskjalf.patch.Hull) = .empty;
+    for (an.pieces) |piece| {
+        for (piece.cuts) |c| try shapes.append(a, .{ .page = piece.page, .box = c.box, .insets = .{ .head = c.head, .tail = c.tail, .rise = c.rise, .fall = c.fall } });
+    }
+    if (shapes.items.len == 0 or shapes.items[0].page >= list.len) return;
+
+    const head = shapes.items[0];
+    const found_type = try letteringOf(a, w.doc, list[head.page], head);
+    var setting: Lettering = found_type orelse .{
+        .font = .{ .num = 0, .gen = 0 },
+        .size = if (head.insets.rise > 0) @max(4, @min(head.insets.rise / 0.95, 24)) else 10,
+        .leading = 0,
+        .letters = &.{},
+    };
+    var font: ?Ref = if (found_type != null and setting.letters.len != 0) setting.font else null;
+    if (font == null or unset(setting.letters, an.correction) != null) {
+        // Said once, naming the patch and the character that stopped it.
+        if (font != null) {
+            if (plan.said) |said| {
+                if (said.len == 0) {
+                    const n = @min(an.where.name.len, said.name.len);
+                    @memcpy(said.name[0..n], an.where.name[0..n]);
+                    said.len = @intCast(n);
+                    said.cp = unset(setting.letters, an.correction).?;
+                }
+            }
+        }
+        font = null;
+        setting.letters = try helveticaLetters(a);
+    }
+
+    var rows: std.ArrayList(hlidskjalf.patch.Row) = .empty;
+    _ = try hlidskjalf.patch.lay(a, shapes.items, an.correction, setting.size, setting.leading, Widths{ .letters = setting.letters }, &rows);
+
+    var found = try file.find(a, an.where);
+    var hull_at: usize = 0;
+    for (an.pieces) |piece| {
+        const first = hull_at;
+        hull_at += piece.cuts.len;
+        if (piece.page >= list.len or piece.cuts.len == 0) continue;
+        var runs: std.ArrayList(annots.Run) = .empty;
+        var said: std.ArrayList(u8) = .empty;
+        for (rows.items) |r| {
+            if (r.hull < first or r.hull >= hull_at or r.to == r.from) continue;
+            const text = an.correction[r.from..r.to];
+            try runs.append(a, .{ .x = r.left, .y = r.baseline, .codes = try tjOf(a, setting.letters, text) });
+            if (said.items.len != 0) try said.append(a, ' ');
+            try said.appendSlice(a, text);
+        }
+        const into = takeOn(&found, piece.page);
+        const ref = try annots.write(w, ap, list[piece.page], .{
+            .kind = .patch,
+            .name = an.where.name,
+            .color = an.color,
+            .text = said.items,
+            .cuts = piece.cuts,
+            .runs = runs.items,
+        }, .{ .author = plan.author, .when = plan.when, .into = if (into) |e| e.ref else null, .type = .{ .font = font, .size = setting.size } });
+        try edits.wrote(a, ref);
+        if (into == null) try edits.add(a, piece.page, ref);
+
+        const on = try hulls.getOrPutValue(a, piece.page, .empty);
+        for (piece.cuts) |c| try on.value_ptr.append(a, .{ .name = an.where.name, .cut = c, .own_box = piece.cuts.len > 1 });
+    }
+    // What the file had on pages the patch has left.
+    for (found.items) |e| try dropWithReplies(a, edits, file, e);
+}
+
+/// A page's data after this save: what it held of patches still on the
+/// page and not written again, and the hulls written; null when nothing
+/// about its patches changed, or what it holds is more than this build can
+/// read, which is kept as it is.
+fn pieceOf(
+    a: Allocator,
+    doc: *Document,
+    p: fenrir.Page,
+    page: u32,
+    file: *const Index,
+    edits: *const Edits,
+    written: ?std.ArrayList(Hulled),
+    plan: Plan,
+) Error!?annots.Piece {
+    const held: pagedata.Data = if (annots.pieceData(doc, p)) |bytes|
+        (pagedata.decode(a, bytes) catch return null)
+    else
+        .{};
+    var refs: std.ArrayList(pagedata.Reference) = .empty;
+    var patches: std.ArrayList(pagedata.Patch) = .empty;
+    var changed = written != null;
+
+    // The file's patches on this page that stay: neither dropped nor
+    // written again.
+    const dropped: []const Ref = if (edits.pages.get(page)) |e| e.drop.items else &.{};
+    for (held.patches) |old| {
+        const r = held.references[old.ref];
+        const keep = r.step == 0 and for (file.entries) |e| {
+            if (e.page != page or e.annot.kind != .patch or !nameIs(r.name, e.annot.name)) continue;
+            const gone = for (dropped) |d| {
+                if (d.num == e.ref.num) break true;
+            } else false;
+            break !gone and !edits.written.contains(e.ref.num);
+        } else false;
+        if (!keep) {
+            changed = true;
+            continue;
+        }
+        var kept = old;
+        kept.ref = try referTo(a, &refs, r.name);
+        try patches.append(a, kept);
+    }
+    if (written) |list| {
+        for (list.items) |h| {
+            const name: pagedata.Name = if (Library.nameNumber(h.name)) |n| .{ .fenrir = n } else .{ .other = h.name };
+            try patches.append(a, .{
+                .ref = try referTo(a, &refs, name),
+                .box = if (h.own_box) h.cut.box else null,
+                .head = h.cut.head,
+                .tail = h.cut.tail,
+                .rise = h.cut.rise,
+                .fall = h.cut.fall,
+            });
+        }
+    }
+    if (!changed) return null;
+    const bytes = try pagedata.encode(a, .{ .named = @max(plan.named, held.named), .references = refs.items, .patches = patches.items });
+    return .{ .private = bytes, .when = plan.when };
+}
+
+fn nameIs(n: pagedata.Name, nm: []const u8) bool {
+    return switch (n) {
+        .fenrir => |k| Library.nameNumber(nm) == k,
+        .other => |s| std.mem.eql(u8, s, nm),
+    };
+}
+
+fn referTo(a: Allocator, refs: *std.ArrayList(pagedata.Reference), name: pagedata.Name) Allocator.Error!u32 {
+    for (refs.items, 0..) |r, i| {
+        if (r.step == 0 and r.name.eql(name)) return @intCast(i);
+    }
+    try refs.append(a, .{ .name = name });
+    return @intCast(refs.items.len - 1);
 }
 
 /// What a reply answers: the anchor's annotation on its first page, and
@@ -664,6 +989,9 @@ pub fn takeOut(a: Allocator, lib: Library, key: []const u8, doc: *Document, now:
         const ink = try lib.strokes(key);
         defer lib.freeStrokes(ink, ink.len);
         for (ink) |k| try held.put(a, try a.dupe(u8, k.anchor), {});
+        const patched = try lib.patches(key);
+        defer lib.freePatches(patched, patched.len);
+        for (patched) |p| try held.put(a, try a.dupe(u8, p.anchor), {});
         const comments = try lib.comments(key);
         defer lib.freeComments(comments, comments.len);
         for (comments) |c| try said.put(a, try a.dupe(u8, c.nm), {});
@@ -674,10 +1002,15 @@ pub fn takeOut(a: Allocator, lib: Library, key: []const u8, doc: *Document, now:
 
     var drops: std.ArrayList(Drop) = .empty;
     var out: TakenOut = .{ .plan = .{} };
+    // A patch's pieces, a page at a time, and the parts of its correction
+    // they say, joined once every page is read: a row holds the whole.
+    var pieces: std.ArrayList(struct { name: []const u8, row: Library.Patch }) = .empty;
+    var texts: std.StringArrayHashMapUnmanaged(std.ArrayList(u8)) = .empty;
     for (list, 0..) |p, at| {
         const page: u32 = @intCast(at);
         const read = try annots.read(a, doc, p);
         if (read.len == 0) continue;
+        const data: ?pagedata.Data = if (annots.pieceData(doc, p)) |bytes| (pagedata.decode(a, bytes) catch null) else null;
         const names = try a.alloc([]const u8, read.len);
         for (read, names) |x, *name| {
             if (unique(read, x.name)) {
@@ -703,7 +1036,39 @@ pub fn takeOut(a: Allocator, lib: Library, key: []const u8, doc: *Document, now:
             try drops.append(a, .{ .where = where, .anchor = true });
             if (gone.contains(name)) continue;
 
-            if (!held.contains(name)) {
+            if (!held.contains(name) and x.kind == .patch) {
+                var hex: [7]u8 = undefined;
+                const color = try a.dupe(u8, if (x.color) |c| hexOf(c, &hex) else "");
+                const own: pagedata.Name = if (Library.nameNumber(name)) |k| .{ .fenrir = k } else .{ .other = name };
+                var shaped = false;
+                if (data) |d| for (d.patches) |pd| {
+                    const r = d.references[pd.ref];
+                    if (r.step != 0 or !r.name.eql(own)) continue;
+                    shaped = true;
+                    const box = pd.box orelse x.lines[0];
+                    try pieces.append(a, .{ .name = name, .row = .{
+                        .page = page,
+                        .x0 = box.min_x,
+                        .y0 = box.min_y,
+                        .x1 = box.max_x,
+                        .y1 = box.max_y,
+                        .head = pd.head,
+                        .tail = pd.tail,
+                        .rise = pd.rise,
+                        .fall = pd.fall,
+                        .color = color,
+                    } });
+                };
+                if (!shaped) {
+                    const box = x.lines[0];
+                    try pieces.append(a, .{ .name = name, .row = .{ .page = page, .x0 = box.min_x, .y0 = box.min_y, .x1 = box.max_x, .y1 = box.max_y, .color = color } });
+                }
+                const got = try texts.getOrPut(a, name);
+                if (!got.found_existing) got.value_ptr.* = .empty;
+                if (got.value_ptr.items.len != 0 and x.text.len != 0) try got.value_ptr.append(a, ' ');
+                try got.value_ptr.appendSlice(a, x.text);
+                out.anchors += 1;
+            } else if (!held.contains(name)) {
                 var hex: [7]u8 = undefined;
                 const color: []u8 = if (x.color) |c| @constCast(hexOf(c, &hex)) else &.{};
                 if (x.kind == .ink) {
@@ -731,7 +1096,7 @@ pub fn takeOut(a: Allocator, lib: Library, key: []const u8, doc: *Document, now:
                 }
                 out.anchors += 1;
             }
-            if (x.text.len != 0 and !said.contains(name) and !unsaid.contains(name)) {
+            if (x.kind != .patch and x.text.len != 0 and !said.contains(name) and !unsaid.contains(name)) {
                 _ = try lib.addComment(key, .{ .anchor = @constCast(name), .nm = @constCast(name), .page = page, .text = @constCast(x.text) }, now);
                 out.comments += 1;
             }
@@ -744,6 +1109,12 @@ pub fn takeOut(a: Allocator, lib: Library, key: []const u8, doc: *Document, now:
             _ = try lib.addComment(key, .{ .anchor = @constCast(names[thread]), .nm = @constCast(name), .page = page, .text = @constCast(x.text) }, now);
             out.comments += 1;
         }
+    }
+    for (pieces.items) |piece| {
+        var row = piece.row;
+        row.anchor = @constCast(piece.name);
+        row.text = if (texts.get(piece.name)) |t| t.items else &.{};
+        _ = try lib.addPatch(key, row, now);
     }
     out.plan = .{ .drops = drops.items };
     return out;
@@ -934,6 +1305,78 @@ fn annotsOf(doc: *Document, arena: Allocator) ![]const annots.Annot {
 
 const yellow: Color = .{ .r = 1, .g = 0.9, .b = 0.2 };
 const blue: Color = .{ .r = 0.3, .g = 0.6, .b = 0.85 };
+
+/// A page that says "Hello world" in a Helvetica with WinAnsi widths, its
+/// font object 4.
+fn helloFile() ![]u8 {
+    const gpa = testing.allocator;
+    const drawn = "BT /F1 10 Tf 100 700 Td (Hello world) Tj ET";
+    const stream = try std.fmt.allocPrint(gpa, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ drawn.len, drawn });
+    defer gpa.free(stream);
+    var widths: Io.Writer.Allocating = .init(gpa);
+    defer widths.deinit();
+    for (32..127) |_| try widths.writer.writeAll("500 ");
+    const font = try std.fmt.allocPrint(gpa, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [{s}] >>", .{widths.written()});
+    defer gpa.free(font);
+    return fileWith("/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R", &.{ font, stream });
+}
+
+test "a patch goes in as a FreeText in the page's own font, its hull in the page's data" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var doc = try Document.open(testing.allocator, try helloFile());
+    defer doc.deinit();
+
+    // Over "Hello world", cut at both ends as a paragraph's hull would be.
+    const hull: annots.Cut = .{ .box = .fromRect(100, 698, 160, 707.5), .head = 2, .tail = 3, .rise = 4, .fall = 4 };
+    var said: Said = .{};
+    var first = try saved(&doc, .{
+        .anchors = &.{.{ .where = .{ .name = "f1" }, .kind = .patch, .correction = "Goodbye all", .pieces = &.{.{ .page = 0, .cuts = &.{hull} }} }},
+        .when = 1,
+        .named = 1,
+        .said = &said,
+    });
+    defer first.deinit();
+
+    const got = try annotsOf(&first, a);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqual(annots.Kind.patch, got[0].kind);
+    try testing.expectEqualStrings("f1", got[0].name);
+    try testing.expectEqualStrings("Goodbye all", got[0].text);
+    // Set in the page's own font, the one the words it hides were in.
+    try testing.expectEqual(@as(u8, 0), said.len);
+    const dict = (try first.fetch(got[0].ref.?)).asDict().?;
+    const fonts = (try first.get((try first.get(dict, "DR")).?.asDict().?, "Font")).?.asDict().?;
+    try testing.expectEqual(@as(u32, 4), fonts.get("F").?.asRef().?.num);
+
+    // The shape is the page's data, and the box is the annotation's own.
+    const page = (try fenrir.pages.all(&first))[0];
+    const data = try pagedata.decode(a, annots.pieceData(&first, page).?);
+    try testing.expectEqual(@as(usize, 1), data.patches.len);
+    try testing.expect(data.references[0].name.eql(.{ .fenrir = 1 }));
+    try testing.expectEqual(@as(?Bounds, null), data.patches[0].box);
+    try testing.expectEqual(@as(f32, 3), data.patches[0].tail);
+
+    // A character the font cannot set: the patch is Helvetica's, and the
+    // save says which patch and which character.
+    var again = try saved(&first, .{
+        .anchors = &.{.{ .where = .{ .name = "f1" }, .kind = .patch, .correction = "a \u{2192} b", .pieces = &.{.{ .page = 0, .cuts = &.{hull} }} }},
+        .when = 2,
+        .said = &said,
+    });
+    defer again.deinit();
+    try testing.expectEqualStrings("f1", said.patch());
+    try testing.expectEqual(@as(u21, 0x2192), said.cp);
+    const back = try annotsOf(&again, a);
+    try testing.expectEqual(@as(usize, 1), back.len);
+    const redone = (try again.fetch(back[0].ref.?)).asDict().?;
+    const helv = (try again.get((try again.get(redone, "DR")).?.asDict().?, "Font")).?.asDict().?;
+    try testing.expect(helv.get("F").?.asRef().?.num != 4);
+    // Written over in place: the page's data names it once still.
+    const later = try pagedata.decode(a, annots.pieceData(&again, (try fenrir.pages.all(&again))[0]).?);
+    try testing.expectEqual(@as(usize, 1), later.patches.len);
+}
 
 test "an anchor and its comments go in as one annotation and a reply, and are written over by name" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

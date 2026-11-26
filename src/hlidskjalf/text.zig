@@ -534,15 +534,15 @@ pub fn splice(gpa: Allocator, page: Page, patches: []const Patch) Allocator.Erro
     var copied: u32 = 0;
     var last: ?usize = null;
     for (boxes, ends) |*b, *end| {
-        const under = coveredBy(patches, b.*);
+        const hidden = coveredBy(patches, b.*);
         // What the page put between this glyph and the one before -- a word
         // space, a line break -- unless both are under one patch.
         const gap = page.text[@min(copied, b.at)..b.at];
-        if (under == null or last == null or under.? != last.?) try out.appendSlice(gpa, gap);
+        if (hidden == null or last == null or hidden.? != last.?) try out.appendSlice(gpa, gap);
         copied = b.at + b.len;
 
         const at: u32 = @intCast(out.items.len);
-        if (under) |p| {
+        if (hidden) |p| {
             if (!said.isSet(p)) {
                 said.set(p);
                 try out.appendSlice(gpa, patches[p].text);
@@ -555,7 +555,7 @@ pub fn splice(gpa: Allocator, page: Page, patches: []const Patch) Allocator.Erro
             b.at = at;
             end.* = @intCast(out.items.len);
         }
-        last = under;
+        last = hidden;
     }
     try out.appendSlice(gpa, page.text[@min(copied, page.text.len)..]);
 
@@ -579,14 +579,19 @@ pub fn splice(gpa: Allocator, page: Page, patches: []const Patch) Allocator.Erro
 /// space is under a patch the same way, so the words a patch hides take
 /// their spaces with them.
 fn coveredBy(patches: []const Patch, b: Box) ?usize {
-    const w = b.box.width() * 0.1;
-    const h = b.box.height() * 0.1;
-    const head: Point = .{ .x = b.box.min_x + w, .y = b.box.max_y - h };
-    const tail: Point = .{ .x = b.box.max_x - w, .y = b.box.min_y + h };
     for (patches, 0..) |p, i| {
-        if (p.hull.contains(head) and p.hull.contains(tail)) return i;
+        if (under(p.hull, b)) return i;
     }
     return null;
+}
+
+/// Whether `b` is one of the glyphs a patch hides; see `coveredBy`. What a
+/// save asks to find the type a patch is set in.
+pub fn under(hull: patch.Hull, b: Box) bool {
+    const w = b.box.width() * 0.1;
+    const h = b.box.height() * 0.1;
+    return hull.contains(.{ .x = b.box.min_x + w, .y = b.box.max_y - h }) and
+        hull.contains(.{ .x = b.box.max_x - w, .y = b.box.min_y + h });
 }
 
 /// Whether the space between two glyphs on a line is a word boundary.

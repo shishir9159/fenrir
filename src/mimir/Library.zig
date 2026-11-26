@@ -1518,6 +1518,7 @@ pub fn clearJournal(lib: Library, path: []const u8) Error!void {
     for ([_][]const u8{
         "DELETE FROM mark WHERE path = ?1",
         "DELETE FROM ink WHERE path = ?1",
+        "DELETE FROM patch WHERE path = ?1",
         "DELETE FROM comment WHERE path = ?1",
         "DELETE FROM gone WHERE path = ?1",
         "DELETE FROM naming WHERE path = ?1",
@@ -1536,6 +1537,7 @@ pub fn journaled(lib: Library, path: []const u8) Error!bool {
     var s = try lib.db.prepare(
         \\SELECT EXISTS (SELECT 1 FROM mark WHERE path = ?1)
         \\OR EXISTS (SELECT 1 FROM ink WHERE path = ?1)
+        \\OR EXISTS (SELECT 1 FROM patch WHERE path = ?1)
         \\OR EXISTS (SELECT 1 FROM comment WHERE path = ?1)
         \\OR EXISTS (SELECT 1 FROM gone WHERE path = ?1)
     );

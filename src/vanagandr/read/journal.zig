@@ -67,6 +67,9 @@ pub const Saving = struct {
     plan: save.Plan,
     /// Mixed into a new `/ID`: the path and the time.
     seed: []const u8,
+    /// Which patch the save set in Helvetica, if one: `plan.said` points
+    /// here.
+    said: save.Said = .{},
 };
 
 /// What a save came back with.
@@ -181,6 +184,7 @@ fn begin(s: *Session, index: u32) void {
     }
     d.save = .posted;
     s.saving = .{ .buffer = index, .arena = arena, .plan = plan, .seed = seed };
+    s.saving.?.plan.said = &s.saving.?.said;
 }
 
 /// Where an arrow's first line begins, from the text map, so that the
@@ -269,8 +273,18 @@ pub fn install(s: *Session, index: u32, outcome: Outcome) void {
     const d = s.disk(index);
     const b = s.buffer(index);
     d.save = .none;
-    if (s.saving) |*w| w.arena.deinit();
+    var said: save.Said = .{};
+    if (s.saving) |*w| {
+        said = w.said;
+        w.arena.deinit();
+    }
     s.saving = null;
+    // After what the save says of itself, so it is the one left showing.
+    defer if (said.len != 0 and outcome == .written) {
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(said.cp, &buf) catch 0;
+        s.say("{s}: patch {s} is set in Helvetica -- its page's font has no {s}", .{ b.title, said.patch(), buf[0..n] });
+    };
     defer if (!s.watching and d.hold == null) {
         if (s.io) |io| d.hold = watch.Hold.take(io, b.path) catch null;
     };
@@ -369,13 +383,22 @@ pub fn closing(s: *Session) void {
             plan.author = a.dupe(u8, name) catch "";
         }
         plan.when = now(s);
+        var said: save.Said = .{};
+        plan.said = &said;
         if (d.hold) |*h| {
             h.release(io);
             d.hold = null;
         }
         const seed = std.fmt.allocPrint(a, "{s}{d}", .{ b.path, plan.when }) catch "";
         switch (writeOut(s.gpa, io, lib, b.path, b.doc, d.held, plan, seed, 0, false)) {
-            .written => |got| s.ctx.note("{s}: written, {d} bytes", .{ b.title, got.bytes }),
+            .written => |got| {
+                s.ctx.note("{s}: written, {d} bytes", .{ b.title, got.bytes });
+                if (said.len != 0) {
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(said.cp, &buf) catch 0;
+                    s.ctx.note("{s}: patch {s} is set in Helvetica -- its page's font has no {s}", .{ b.title, said.patch(), buf[0..n] });
+                }
+            },
             .unchanged => {},
             .stale => s.ctx.note("{s} changed on disk; its marks stay in the library, and go in at the next save", .{b.title}),
             .refused => |err| s.ctx.note("{s} is not written, and its marks stay in the library: {s}", .{ b.title, save.whyNot(err) }),

@@ -731,6 +731,16 @@ pub fn correct(m: *Marks, gpa: Allocator, anchor: u64, text: []const u8) Allocat
     }
 }
 
+/// A patch read a page at a time, given the whole of its correction once
+/// every page is: each page's annotation says the part it shows. Not a
+/// change, as loading is not.
+pub fn adoptText(m: *Marks, anchor: u64, text: []const u8) Allocator.Error!void {
+    const owned = try m.own(text);
+    for (m.list.items) |*mark| {
+        if (mark.anchor == anchor and mark.kind == .patch) mark.text = owned;
+    }
+}
+
 /// Every line of an anchor, in the group that is open: a patch goes whole,
 /// since half a correction is not one.
 pub fn removeAnchor(m: *Marks, gpa: Allocator, anchor: u64) Allocator.Error!usize {
