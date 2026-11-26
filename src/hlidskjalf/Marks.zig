@@ -1924,7 +1924,7 @@ test "a patch is hit on its hull, corrected on every piece, and goes whole" {
     var m: Marks = .{};
     defer m.deinit(gpa);
 
-    // Two pieces, two columns, of one patch: the left a hexagon.
+    // Two pieces, two columns, of one patch: the left cut at two corners.
     const anchor = m.newName();
     m.beginGroup();
     _ = try m.add(gpa, .{
@@ -1941,6 +1941,9 @@ test "a patch is hit on its hull, corrected on every piece, and goes whole" {
     // Inside the box but in the corner the hull cuts: not the patch.
     try testing.expectEqual(@as(?usize, null), m.at(0, .{ .x = 74, .y = 698 }));
     try testing.expectEqual(@as(?usize, 0), m.at(0, .{ .x = 150, .y = 670 }));
+    // The cut is square: the foot of the first line just before the patch
+    // begins is the page's, where a sloped cut once took it.
+    try testing.expectEqual(@as(?usize, null), m.at(0, .{ .x = 165, .y = 691 }));
 
     try m.correct(gpa, anchor, "the");
     m.beginGroup();

@@ -1,16 +1,13 @@
-//! Patches on the page: a body, two wedges, and the correction set in the
-//! page's own type.
+//! Patches on the page: a body, and the correction set in the page's own
+//! type.
 //!
 //! ## The shape
 //!
 //! The overlay is the instance pipeline, and an instance is an axis-aligned
 //! rounded box -- see the note at the top of `rect.zig`. A patch's hull is
-//! a hexagon with two sloped edges, so it is drawn as the rectangle between
-//! the slopes, one fill, and each slope scanlined into rows a device pixel
-//! tall that end at a fractional x. The box's own edge antialiasing makes
-//! the diagonal come out clean rather than stepped. A slope spans about a
-//! line, so a wedge is a line's height in instances: about fourteen at
-//! 100%, fifty-six at 400%.
+//! its box with two corners cut out square (`patch.hullOf`), so it is three
+//! fills at any zoom: the first line from where it begins, the lines
+//! between across the column, and the last line to where it ends.
 //!
 //! ## The type
 //!
@@ -566,55 +563,44 @@ fn place(s: *Session, c: anytype, page: ?*const Face, px: f32, text: []const u8,
     return pen;
 }
 
-/// A hull, opaque: the rectangle between its slopes, and each slope a row a
-/// device pixel tall. `w` is the hull's box in the window and `k` points to
-/// pixels.
+/// A hull, opaque: the first line from where it begins, the lines between
+/// across the column, and the last line to where it ends. `w` is the hull's
+/// box in the window and `k` points to pixels.
 pub fn body(over: *DrawList, h: Hull, w: Bounds, k: f32, fill: Color) !void {
     const i = h.insets;
-    // Where each band ends, on a whole pixel, so the rows and the body
-    // between them meet without a seam.
-    const a = @min(w.max_y, @round(w.min_y + i.rise * k));
-    const z = @max(a, @round(w.max_y - i.fall * k));
+    // Where the first line's band ends and the last line's begins, on a
+    // whole pixel, so the three meet without a seam. A rectangle has
+    // neither, and is the middle band alone.
+    const a = if (i.rise > 0) std.math.clamp(@round(w.min_y + i.rise * k), w.min_y, w.max_y) else w.min_y;
+    const z = if (i.fall > 0) std.math.clamp(@round(w.max_y - i.fall * k), a, w.max_y) else w.max_y;
+    if (a > w.min_y) try over.fill(.fromRect(w.min_x + i.head * k, w.min_y, w.max_x, a), fill);
     if (z > a) try over.fill(.fromRect(w.min_x, a, w.max_x, z), fill);
-    try band(over, h, w, k, w.min_y, a, fill);
-    try band(over, h, w, k, z, w.max_y, fill);
-}
-
-/// The most rows a wedge is drawn in. A wedge taller than this, at a zoom
-/// that makes a line hundreds of pixels high, is drawn in taller rows.
-const max_rows = 256;
-
-fn band(over: *DrawList, h: Hull, w: Bounds, k: f32, from: f32, to: f32, fill: Color) !void {
-    if (!(to > from)) return;
-    const step = @max(1, @ceil((to - from) / max_rows));
-    var y = from;
-    while (y < to) {
-        const next = @min(to, @floor(y / step) * step + step);
-        // Back into the page at the row's middle, for the span there.
-        const span = h.span(h.box.max_y - ((y + next) * 0.5 - w.min_y) / k);
-        try over.fill(.fromRect(w.min_x + (span[0] - h.box.min_x) * k, y, w.min_x + (span[1] - h.box.min_x) * k, next), fill);
-        y = next;
-    }
+    if (w.max_y > z) try over.fill(.fromRect(w.min_x, z, w.max_x - i.tail * k, w.max_y), fill);
 }
 
 // -- tests --------------------------------------------------------------------
 
 const testing = std.testing;
 
-test "a hull is drawn as its body and a row a pixel for each slope" {
+test "a hull is drawn as three bands: the first line, the lines between, the last" {
     const gpa = testing.allocator;
     var over: DrawList = .init(gpa, .fromRect(0, 0, 800, 800));
     defer over.deinit();
 
-    // A paragraph's hull at 2x: a line and a half's cut at each corner.
+    // A paragraph's hull at 2x: a line's cut at each corner.
     const h: Hull = .{
         .box = .fromRect(72, 654, 540, 700),
         .insets = .{ .head = 128, .tail = 140, .rise = 10, .fall = 10 },
     };
     const w: Bounds = .fromRect(10, 20, 10 + 468 * 2, 20 + 46 * 2);
     try body(&over, h, w, 2, .white);
-    // The body, and twenty rows for each of the two wedges.
-    try testing.expectEqual(@as(usize, 1 + 20 + 20), over.instances.items.len);
+    try testing.expectEqual(@as(usize, 3), over.instances.items.len);
+    // Square cuts: the first line from where it begins, and the last to
+    // where it ends -- the author's, over the slopes that hid a triangle
+    // of the words beside each.
+    try testing.expectEqual([4]f32{ 266, 20, 946, 40 }, over.instances.items[0].dst);
+    try testing.expectEqual([4]f32{ 10, 40, 946, 92 }, over.instances.items[1].dst);
+    try testing.expectEqual([4]f32{ 10, 92, 666, 112 }, over.instances.items[2].dst);
 
     // A rectangle is the body alone.
     over.reset(.fromRect(0, 0, 800, 800));

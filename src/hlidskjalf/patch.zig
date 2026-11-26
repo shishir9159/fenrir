@@ -1,24 +1,26 @@
-//! What a patch covers: the convex hull of the words it replaces, one a
-//! column a page.
+//! What a patch covers: the hull of the words it replaces, one a column a
+//! page.
 //!
 //! A patch hides a passage and sets a correction in its place, so its shape
 //! is the passage's -- and a passage is a run of lines, each a box from
 //! `selectionBoxes`, the first begun wherever the selection began and the
-//! last ended wherever it ended. The hull of stacked boxes like that is at
-//! most a hexagon:
+//! last ended wherever it ended. Its hull is the box of every line with two
+//! corners cut out square:
 //!
-//!     x0 ·────────────────────────────· R      first line
-//!       ╱                             │
-//!   L ·                               │        whole lines
-//!     │                               · (R, foot of the lines above the last)
-//!     │                                ╲
-//!     ·────────────────────────────────· x1    last line
+//!            x0 ·──────────────────────────────· R      first line
+//!               │                              │
+//!     L ·───────·                              │        whole lines
+//!       │                             ·────────· (R, foot of the lines above the last)
+//!       │                             │
+//!       ·─────────────────────────────· x1              last line
 //!
-//! Its box is every line together, and two corners are cut off it: the
-//! top-left, from where the first line begins down to the column's left
-//! edge one line lower, and the bottom-right, from the column's right edge
-//! down to where the last line ends. Four numbers say how much: `Insets`.
-//! One line, or a `V` selection, is the box with nothing cut.
+//! The top-left cut is the first line's unselected head: straight down from
+//! where the first line begins to the line's foot, and across to the
+//! column's left edge. The bottom-right is the last line's unselected tail,
+//! the same way up from where it ends. Four numbers say how much: `Insets`.
+//! One line, or a `V` selection, is the box with nothing cut. Between the
+//! first line and the last a ragged edge is covered out to the column's, so
+//! the passage reads as one patch and not a staircase of line boxes.
 //!
 //! **Several columns, or several pages, are several hulls.** A hull across
 //! the gutter of a paper would cover the column beside it, and one across
@@ -38,17 +40,19 @@ const gelgja = @import("../gelgja.zig");
 const Bounds = gelgja.Bounds;
 const Point = gelgja.Point;
 
-/// The two corners a hull cuts off its box, in points. All four are zero
+/// The two corners a hull cuts out of its box, in points. All four are zero
 /// for a rectangle.
 pub const Insets = struct {
-    /// How far right of the box's left edge the first line begins.
+    /// How far right of the box's left edge the first line begins: the top-
+    /// left cut's width.
     head: f32 = 0,
-    /// How far left of the box's right edge the last line ends.
+    /// How far left of the box's right edge the last line ends: the bottom-
+    /// right cut's width.
     tail: f32 = 0,
-    /// How far down the left edge the top-left cut reaches: about the first
+    /// How far down from the top the top-left cut reaches: about the first
     /// line's height.
     rise: f32 = 0,
-    /// How far up the right edge the bottom-right cut reaches: about the
+    /// How far up from the foot the bottom-right cut reaches: about the
     /// last line's height.
     fall: f32 = 0,
 
@@ -71,58 +75,52 @@ pub const Hull = struct {
     box: Bounds = .empty,
     insets: Insets = .{},
 
-    /// The six corners, clockwise from where the first line begins. Two of
-    /// them coincide with their neighbours on a rectangle, which costs a
-    /// reader of them nothing.
-    pub fn corners(h: Hull) [6]Point {
+    /// The eight corners, clockwise from where the first line begins: round
+    /// the box, in and up where the last line ends, and in and up again
+    /// under the first line's head. On a rectangle the cuts' corners
+    /// coincide with the box's, which costs a reader of them nothing.
+    pub fn corners(h: Hull) [8]Point {
         const b = h.box;
         const i = h.insets;
         return .{
             .{ .x = b.min_x + i.head, .y = b.max_y },
             .{ .x = b.max_x, .y = b.max_y },
             .{ .x = b.max_x, .y = b.min_y + i.fall },
+            .{ .x = b.max_x - i.tail, .y = b.min_y + i.fall },
             .{ .x = b.max_x - i.tail, .y = b.min_y },
             .{ .x = b.min_x, .y = b.min_y },
             .{ .x = b.min_x, .y = b.max_y - i.rise },
+            .{ .x = b.min_x + i.head, .y = b.max_y - i.rise },
         };
     }
 
     /// Whether `p` is on the patch: in the box, and not in either corner it
-    /// cuts off. What a click on a patch asks, since its box takes in the
-    /// words before the first line's and after the last line's.
+    /// cuts out. What a click on a patch asks, since its box takes in the
+    /// words before the first line's and after the last line's. A cut's
+    /// edges are the patch's.
     pub fn contains(h: Hull, p: Point) bool {
         const b = h.box;
         if (!b.contains(p)) return false;
         const i = h.insets;
-        // Each corner's triangle, measured from the corner it cuts: a point
-        // whose two fractions along the legs sum under one is inside it.
-        if (i.head > 0 and i.rise > 0) {
-            const u = (p.x - b.min_x) / i.head;
-            const w = (b.max_y - p.y) / i.rise;
-            if (u + w < 1) return false;
-        }
-        if (i.tail > 0 and i.fall > 0) {
-            const u = (b.max_x - p.x) / i.tail;
-            const w = (p.y - b.min_y) / i.fall;
-            if (u + w < 1) return false;
-        }
+        if (p.x < b.min_x + i.head and p.y > b.max_y - i.rise) return false;
+        if (p.x > b.max_x - i.tail and p.y < b.min_y + i.fall) return false;
         return true;
     }
 
-    /// Where the hull's left edge is at height `y`, and its right: the
-    /// span a scanline at that height covers. Both are the box's edges away
-    /// from the two cuts.
-    pub fn span(h: Hull, y: f32) [2]f32 {
+    /// The span a row of type from `lo` up to `hi` fits across: the box's
+    /// width, less the first line's head if the row reaches up into it and
+    /// the last line's tail if it reaches down into it.
+    pub fn across(h: Hull, lo: f32, hi: f32) [2]f32 {
         const b = h.box;
         const i = h.insets;
+        // Half a point: a row set on the line under the first one meets the
+        // head's foot exactly, and its rounding must not narrow it by a
+        // whole head.
+        const slack = 0.5;
         var left = b.min_x;
         var right = b.max_x;
-        if (i.rise > 0 and y > b.max_y - i.rise) {
-            left += i.head * std.math.clamp((y - (b.max_y - i.rise)) / i.rise, 0, 1);
-        }
-        if (i.fall > 0 and y < b.min_y + i.fall) {
-            right -= i.tail * std.math.clamp((b.min_y + i.fall - y) / i.fall, 0, 1);
-        }
+        if (hi > b.max_y - i.rise + slack) left += i.head;
+        if (lo < b.min_y + i.fall - slack) right -= i.tail;
         return .{ left, right };
     }
 };
@@ -131,14 +129,15 @@ pub const Hull = struct {
 /// order. `whole` is a `V` selection, whose lines are taken whole and whose
 /// hull is a rectangle.
 ///
-/// **The hull covers part of the unselected head of the first line, and of
-/// the tail of the last, on purpose.** The author asked for the hull over
-/// per-line `/QuadPoints`, which cover exactly the selection: those are
-/// concave, a staircase down the left of the passage and up the right, and
-/// a correction set inside a staircase reads as torn paper. The words before
-/// the first line's and after the last line's that a cut leaves under the
-/// patch are the price of a shape that reads as one patch. Do not simplify
-/// this back to a box a line.
+/// **The cuts are square: a patch covers none of the first line's
+/// unselected head, nor the last line's tail.** This was the convex hull
+/// once, its cuts sloped from where the first line begins down to the
+/// column's edge a line lower, and the slope laid a triangle over the words
+/// before the selection, and another over those after it. The author called
+/// that wrong and asked for the corner it skipped, under where the patch
+/// begins and over where it ends. Do not slope the cuts again or make the
+/// hull convex; nor, the other way, take a box a line, a staircase that
+/// reads as torn paper -- only the first and last lines are cut.
 pub fn hullOf(page: u32, lines: []const Bounds, whole: bool) Hull {
     std.debug.assert(lines.len != 0);
     var box: Bounds = .empty;
@@ -149,17 +148,20 @@ pub fn hullOf(page: u32, lines: []const Bounds, whole: bool) Hull {
     const first = lines[0];
     const last = lines[lines.len - 1];
 
-    // The left cut comes down to the top of the highest line after the
-    // first, or to the first line's foot if that is lower: nothing but the
-    // first line is ever inside it.
+    // The head's cut comes down the first line to its foot, or only to the
+    // top of the highest line after it where that is higher -- a
+    // superscript, a tight setting -- so no other line is ever inside it.
     var below = first.min_y;
     for (lines[1..]) |l| below = @max(below, l.max_y);
     below = std.math.clamp(below, box.min_y, box.max_y);
-    // And the right cut up to the foot of the lowest line before the last,
-    // or to the last line's top if that is higher.
+    // And the tail's up the last line to its top, or only to the foot of
+    // the lowest line before it where that is lower.
     var above = last.max_y;
     for (lines[0 .. lines.len - 1]) |l| above = @min(above, l.min_y);
     above = std.math.clamp(above, box.min_y, box.max_y);
+    // So the two cuts never share a height, and the band between them,
+    // empty or not, runs the box's width.
+    std.debug.assert(below >= above);
 
     h.insets = .{
         .head = first.min_x - box.min_x,
@@ -167,7 +169,6 @@ pub fn hullOf(page: u32, lines: []const Bounds, whole: bool) Hull {
         .rise = box.max_y - below,
         .fall = above - box.min_y,
     };
-    std.debug.assert(convex(&h.corners()));
     return h;
 }
 
@@ -225,10 +226,9 @@ pub fn lay(gpa: Allocator, pieces: []const Hull, text: []const u8, size: f32, le
             base -= pitch;
             row += 1;
         }) {
-            const upper = h.span(@min(base + 0.75 * size, h.box.max_y));
-            const lower = h.span(@max(base - 0.2 * size, h.box.min_y));
-            const left = @max(upper[0], lower[0]);
-            const width = @min(upper[1], lower[1]) - left;
+            const span = h.across(base - 0.2 * size, base + 0.75 * size);
+            const left = span[0];
+            const width = span[1] - left;
             // A row starts at a word, not at the space before it.
             while (at < text.len and text[at] == ' ') at += 1;
             const end = fit(text, at, width / size, widths);
@@ -262,24 +262,6 @@ fn fit(text: []const u8, from: usize, width: f32, widths: anytype) usize {
     return at;
 }
 
-/// Whether a polygon turns the same way at every corner, or goes straight
-/// on: no reflex corner. A hull has none by construction, and this is the
-/// check that construction keeps.
-pub fn convex(points: []const Point) bool {
-    var sign: f32 = 0;
-    for (points, 0..) |a, i| {
-        const b = points[(i + 1) % points.len];
-        const c = points[(i + 2) % points.len];
-        const turn = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
-        // A slack of a thousandth of a square point: two corners that
-        // coincide make a turn of nothing, which is not a turn either way.
-        if (@abs(turn) < 1e-3) continue;
-        if (sign == 0) sign = std.math.sign(turn);
-        if (std.math.sign(turn) != sign) return false;
-    }
-    return true;
-}
-
 // -- tests --------------------------------------------------------------------
 
 const testing = std.testing;
@@ -311,7 +293,7 @@ test "one line is a rectangle, and so is a V selection" {
     try testing.expectEqual(line(72, 654, 540, 700), whole.box);
 }
 
-test "a paragraph's hull is a hexagon cut from where it begins to where it ends" {
+test "a paragraph's hull is its box with the first line's head and the last line's tail cut out" {
     var buf: [4]Bounds = undefined;
     const lines = paragraph(200, 400, 4, &buf);
     const h = hullOf(0, lines, false);
@@ -319,17 +301,18 @@ test "a paragraph's hull is a hexagon cut from where it begins to where it ends"
     try testing.expectEqual(line(72, 654, 540, 700), h.box);
     try testing.expectEqual(@as(f32, 128), h.insets.head);
     try testing.expectEqual(@as(f32, 140), h.insets.tail);
-    // Down the left to the first line's foot, which is below the second
-    // line's top here; and up the right to the last line's top.
+    // Down the first line to its foot, which is below the second line's
+    // top here; and up the last line to its top.
     try testing.expectEqual(@as(f32, 10), h.insets.rise);
     try testing.expectEqual(@as(f32, 10), h.insets.fall);
 
     const c = h.corners();
     try testing.expectEqual(Point{ .x = 200, .y = 700 }, c[0]);
     try testing.expectEqual(Point{ .x = 540, .y = 664 }, c[2]);
-    try testing.expectEqual(Point{ .x = 400, .y = 654 }, c[3]);
-    try testing.expectEqual(Point{ .x = 72, .y = 690 }, c[5]);
-    try testing.expect(convex(&c));
+    try testing.expectEqual(Point{ .x = 400, .y = 664 }, c[3]);
+    try testing.expectEqual(Point{ .x = 400, .y = 654 }, c[4]);
+    try testing.expectEqual(Point{ .x = 72, .y = 690 }, c[6]);
+    try testing.expectEqual(Point{ .x = 200, .y = 690 }, c[7]);
 }
 
 test "every selected line is inside its hull, and the cut corners are not" {
@@ -345,27 +328,39 @@ test "every selected line is inside its hull, and the cut corners are not" {
     // The column's top-left and bottom-right corners are cut away.
     try testing.expect(!h.contains(.{ .x = 73, .y = 699 }));
     try testing.expect(!h.contains(.{ .x = 539, .y = 655 }));
+    // And the gap under the first line runs the column's width.
+    try testing.expect(h.contains(.{ .x = 73, .y = 689 }));
 }
 
-test "the hull covers some of the words before the first line's and after the last line's, as asked" {
-    // The author chose the hull over a box a line, knowing it takes in the
-    // foot of the first line's unselected head and the top of the last
-    // line's unselected tail. This pins that it does: do not "fix" it.
+test "the hull covers none of the words before the first line's or after the last line's" {
+    // The author asked for this: the sloped cut of a convex hull laid a
+    // triangle over the foot of the first line's unselected head and the
+    // top of the last line's unselected tail. Each cut is square, down the
+    // line from where the selection begins and up it from where it ends.
+    // Do not slope them again.
     var buf: [4]Bounds = undefined;
     const lines = paragraph(200, 400, 4, &buf);
     const h = hullOf(0, lines, false);
-    try testing.expect(h.contains(.{ .x = 180, .y = 691 }));
-    try testing.expect(h.contains(.{ .x = 420, .y = 663 }));
+    try testing.expect(!h.contains(.{ .x = 180, .y = 691 }));
+    try testing.expect(!h.contains(.{ .x = 199.5, .y = 690.5 }));
+    try testing.expect(!h.contains(.{ .x = 420, .y = 663 }));
+    try testing.expect(!h.contains(.{ .x = 400.5, .y = 663.5 }));
+    // The first line from where it begins, and the last to where it ends.
+    try testing.expect(h.contains(.{ .x = 200.5, .y = 690.5 }));
+    try testing.expect(h.contains(.{ .x = 399.5, .y = 663.5 }));
 }
 
-test "a scanline's span runs between the cuts" {
+test "a row is narrowed by a cut only where it reaches into it" {
     var buf: [4]Bounds = undefined;
     const h = hullOf(0, paragraph(200, 400, 4, &buf), false);
-    try testing.expectEqual([2]f32{ 200, 540 }, h.span(700));
-    try testing.expectEqual([2]f32{ 136, 540 }, h.span(695));
-    try testing.expectEqual([2]f32{ 72, 540 }, h.span(677));
-    try testing.expectEqual([2]f32{ 72, 470 }, h.span(659));
-    try testing.expectEqual([2]f32{ 72, 400 }, h.span(654));
+    // The first line's own, the second's, the last's, and all of them.
+    try testing.expectEqual([2]f32{ 200, 540 }, h.across(690, 700));
+    try testing.expectEqual([2]f32{ 72, 540 }, h.across(678, 688));
+    try testing.expectEqual([2]f32{ 72, 400 }, h.across(654, 664));
+    try testing.expectEqual([2]f32{ 200, 400 }, h.across(654, 700));
+    // Into the head's foot by less than the slack, and by more.
+    try testing.expectEqual([2]f32{ 72, 540 }, h.across(677.6, 690.4));
+    try testing.expectEqual([2]f32{ 200, 540 }, h.across(679, 692));
 }
 
 test "lines split by page and by column, one hull a run" {
@@ -390,14 +385,14 @@ test "lines split by page and by column, one hull a run" {
 }
 
 /// `contains` with a thousandth of slack, for a corner that lies on a cut
-/// and comes out of the division a rounding either side of it.
+/// and comes out of the insets' subtraction a rounding either side of it.
 fn holds(h: Hull, p: Point) bool {
     const e = 1e-3;
     const b = h.box;
     if (p.x < b.min_x - e or p.x > b.max_x + e or p.y < b.min_y - e or p.y > b.max_y + e) return false;
     const i = h.insets;
-    if (i.head > 0 and i.rise > 0 and (p.x - b.min_x) / i.head + (b.max_y - p.y) / i.rise < 1 - e) return false;
-    if (i.tail > 0 and i.fall > 0 and (b.max_x - p.x) / i.tail + (p.y - b.min_y) / i.fall < 1 - e) return false;
+    if (p.x < b.min_x + i.head - e and p.y > b.max_y - i.rise + e) return false;
+    if (p.x > b.max_x - i.tail + e and p.y < b.min_y + i.fall - e) return false;
     return true;
 }
 
@@ -439,7 +434,7 @@ test "a correction is laid through its pieces in order, broken at words" {
     try testing.expectEqual(@as(u32, 14), rows.items[1].to);
 }
 
-test "a hull is convex however ragged the lines it is made of" {
+test "a hull holds every line it is made of, and not the first's head or the last's tail, however ragged" {
     var prng: std.Random.DefaultPrng = .init(0x9a7c4);
     const r = prng.random();
     var buf: [12]Bounds = undefined;
@@ -455,13 +450,30 @@ test "a hull is convex however ragged the lines it is made of" {
             l.* = line(x0, top - h, x1, top);
             top -= h * (0.6 + r.float(f32));
         }
-        const hull = hullOf(0, buf[0..n], false);
-        try testing.expect(convex(&hull.corners()));
-        for (buf[0..n]) |l| {
+        const lines = buf[0..n];
+        const hull = hullOf(0, lines, false);
+        for (lines) |l| {
             for ([_]Point{
                 .{ .x = l.min_x, .y = l.min_y }, .{ .x = l.max_x, .y = l.min_y },
                 .{ .x = l.min_x, .y = l.max_y }, .{ .x = l.max_x, .y = l.max_y },
             }) |p| try testing.expect(holds(hull, p));
+        }
+
+        // Just before the first line begins, at a height of it no other
+        // line reaches: not covered. Nor just after the last line ends.
+        const first = lines[0];
+        const last = lines[n - 1];
+        var highest = -std.math.inf(f32);
+        for (lines[1..]) |l| highest = @max(highest, l.max_y);
+        const foot = @max(first.min_y, highest);
+        if (first.max_y > foot + 0.01 and first.min_x > hull.box.min_x + 0.01) {
+            try testing.expect(!hull.contains(.{ .x = first.min_x - 0.005, .y = (first.max_y + foot) / 2 }));
+        }
+        var lowest = std.math.inf(f32);
+        for (lines[0 .. n - 1]) |l| lowest = @min(lowest, l.min_y);
+        const head = @min(last.max_y, lowest);
+        if (last.min_y < head - 0.01 and last.max_x < hull.box.max_x - 0.01) {
+            try testing.expect(!hull.contains(.{ .x = last.max_x + 0.005, .y = (last.min_y + head) / 2 }));
         }
     }
 }

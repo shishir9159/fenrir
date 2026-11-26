@@ -89,7 +89,7 @@ pub const Kind = enum {
 };
 
 /// A patch's hull, as the reader's `patch.Hull` has it: a box and the two
-/// corners it cuts off, which `write` draws.
+/// corners it cuts out square, which `write` draws.
 pub const Cut = struct {
     box: Bounds,
     head: f32 = 0,
@@ -97,14 +97,17 @@ pub const Cut = struct {
     rise: f32 = 0,
     fall: f32 = 0,
 
-    /// The six corners, clockwise from where the first line begins: the
-    /// same six as `hlidskjalf.patch.Hull`'s.
-    fn corners(c: Cut) [6][2]f32 {
+    /// The eight corners, clockwise from where the first line begins: the
+    /// same eight as `hlidskjalf.patch.Hull`'s. Square, not sloped -- the
+    /// author's, so the words beside the first line's start and the last
+    /// line's end show.
+    fn corners(c: Cut) [8][2]f32 {
         const b = c.box;
         return .{
             .{ b.min_x + c.head, b.max_y }, .{ b.max_x, b.max_y },
-            .{ b.max_x, b.min_y + c.fall }, .{ b.max_x - c.tail, b.min_y },
-            .{ b.min_x, b.min_y },          .{ b.min_x, b.max_y - c.rise },
+            .{ b.max_x, b.min_y + c.fall }, .{ b.max_x - c.tail, b.min_y + c.fall },
+            .{ b.max_x - c.tail, b.min_y }, .{ b.min_x, b.min_y },
+            .{ b.min_x, b.max_y - c.rise }, .{ b.min_x + c.head, b.max_y - c.rise },
         };
     }
 };
@@ -882,9 +885,8 @@ fn drawMarkup(c: *Content, kind: Kind, lines: []const Bounds, rgb: Rgb) Io.Write
 
 /// A patch: its hulls filled with paper, tinted a quarter of the way to its
 /// colour as the reader tints it, and its runs set over them, clipped to
-/// them. Exact in every reader -- a content stream has no axis-aligned
-/// rule, so the hexagon is a path -- where fenrir's own overlay needs its
-/// rows and wedges. Returns the box it covers.
+/// them. Each hull is one path of eight corners, where fenrir's own
+/// overlay, which draws only boxes, fills three. Returns the box it covers.
 fn drawPatch(c: *Content, cuts: []const Cut, runs: []const Run, size: f32, rgb: Rgb) Io.Writer.Error!Bounds {
     var box: Bounds = .empty;
     try c.op("q");

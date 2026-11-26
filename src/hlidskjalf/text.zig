@@ -513,9 +513,10 @@ pub const Patch = struct {
 /// a copy, owned by the caller, whose boxes and lines are `page`'s with
 /// their spans moved.
 ///
-/// A glyph is under a patch when its middle is; the first such glyph in
-/// reading order says the whole correction, which the rest of that patch's
-/// glyphs and the spaces and line breaks between them give way to.
+/// A glyph is under a patch when it is wholly inside it, near enough
+/// (`coveredBy`); the first such glyph in reading order says the whole
+/// correction, which the rest of that patch's glyphs and the spaces and
+/// line breaks between them give way to.
 pub fn splice(gpa: Allocator, page: Page, patches: []const Patch) Allocator.Error!Page {
     const boxes = try gpa.dupe(Box, page.boxes);
     errdefer gpa.free(boxes);
@@ -573,11 +574,11 @@ pub fn splice(gpa: Allocator, page: Page, patches: []const Patch) Allocator.Erro
 /// The patch a glyph is under, by index, or null: the one with both its
 /// top-left and its bottom-right inside the hull, a tenth in from each.
 ///
-/// Not its middle. A hull covers the foot of the words before its first
-/// line's and the top of those after its last line's (`patch.hullOf`), and
-/// the middle of one of those is under the cut; its corners are not. A
-/// space is under a patch the same way, so the words a patch hides take
-/// their spaces with them.
+/// Not its middle. A hull's box reaches past its lines -- a ragged edge
+/// covered out to the column's, the leading between lines -- and the line
+/// above's descenders or a superscript beside the passage can have a
+/// middle inside it and a corner out. A space is under a patch the same
+/// way, so the words a patch hides take their spaces with them.
 fn coveredBy(patches: []const Patch, b: Box) ?usize {
     for (patches, 0..) |p, i| {
         if (under(p.hull, b)) return i;
