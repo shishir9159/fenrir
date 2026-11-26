@@ -29,7 +29,9 @@
 //! nothing is laid out per frame. The glyphs are placed the way
 //! `Fonts.layout` places them, from the lettering's glyphs and the PDF's
 //! widths rather than through the shaper, which would ask the program's
-//! cmap.
+//! cmap -- once, with the layout, against a row's origin on a whole pixel,
+//! so a frame only moves them to where the row is. Placing them every frame
+//! cost fifty patches on screen 0.18 ms of a 0.14 ms frame.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -62,6 +64,10 @@ pub const State = struct {
     looks: std.ArrayList(Look) = .empty,
     laid: std.ArrayList(Laid) = .empty,
     rows: std.ArrayList(Row) = .empty,
+    placed: std.ArrayList(Placed) = .empty,
+    /// The atlas's generation the glyphs were placed in: a cleared atlas
+    /// has none of them where they were.
+    generation: u32 = 0,
 
     /// After the interface is destroyed: its fonts borrow the programs.
     pub fn deinit(st: *State, gpa: Allocator) void {
@@ -72,6 +78,13 @@ pub const State = struct {
         st.looks.deinit(gpa);
         st.laid.deinit(gpa);
         st.rows.deinit(gpa);
+        st.placed.deinit(gpa);
+    }
+
+    fn forget(st: *State) void {
+        st.laid.clearRetainingCapacity();
+        st.rows.clearRetainingCapacity();
+        st.placed.clearRetainingCapacity();
     }
 };
 
@@ -104,7 +117,13 @@ const Look = struct {
 /// A patch's correction, laid out at one size in one face.
 const Laid = struct {
     anchor: u64,
+    /// Which text: a mark's by where it is, since a changed correction is
+    /// a new slice; the one being typed by a hash of it, since the buffer
+    /// it is typed into is reused.
     text: u64,
+    /// Every glyph it needed was in the atlas. One that was not -- the
+    /// atlas full for the frame -- is laid again on the next.
+    whole: bool = true,
     px: f32,
     face: Fonts.FontId,
     first: u32,
@@ -122,7 +141,16 @@ const Row = struct {
     to: u32,
     left: f32,
     baseline: f32,
+    /// Its glyphs, in `placed`, and where its pen finished, in pixels from
+    /// its origin.
+    first: u32 = 0,
+    count: u32 = 0,
+    pen: f32 = 0,
 };
+
+/// One glyph of a row, placed against the row's origin on a whole pixel:
+/// where it goes from there, and where it is in the atlas.
+const Placed = struct { dst: Bounds, src: Bounds };
 
 /// How many layouts are kept before they are all dropped: far more than are
 /// on screen at once, and a correction being typed makes one a key.
@@ -360,19 +388,16 @@ const max_pieces = 32;
 
 /// The rows a patch's correction is laid in at `px`, laying them out first
 /// when the text, the face or the size has changed since.
-fn laidFor(s: *Session, b: *Buffer, anchor: u64, text: []const u8, look: Look, k: f32) ?Laid {
+fn laidFor(s: *Session, b: *Buffer, anchor: u64, text: []const u8, live: bool, look: Look, k: f32) ?Laid {
     const c = s.chrome orelse return null;
     const px = quantised(look.size * k);
     const page: ?*const Face = if (faceOf(s, look.doc, look.object)) |f| (if (f.state == .ready) f else null) else null;
     const face = if (page) |f| f.id else fallbackFace(s);
-    const hash = std.hash.Wyhash.hash(0, text);
+    const key: u64 = if (live) std.hash.Wyhash.hash(0, text) else @intFromPtr(text.ptr) *% 0x9e3779b97f4a7c15 +% text.len;
     for (s.patches.laid.items) |l| {
-        if (l.anchor == anchor and l.text == hash and l.px == px and l.face == face) return l;
+        if (l.anchor == anchor and l.text == key and l.px == px and l.face == face and l.whole) return l;
     }
-    if (s.patches.laid.items.len >= laid_limit) {
-        s.patches.laid.clearRetainingCapacity();
-        s.patches.rows.clearRetainingCapacity();
-    }
+    if (s.patches.laid.items.len >= laid_limit) s.patches.forget();
 
     // In points at the quantised size, so the lines break where the glyphs
     // drawn at `px` end.
@@ -387,18 +412,24 @@ fn laidFor(s: *Session, b: *Buffer, anchor: u64, text: []const u8, look: Look, k
     defer laid_rows.deinit(s.gpa);
     const widths: Widths = .{ .fonts = &c.fonts, .page = page, .fallback = fallbackFace(s) };
     const at = hlidskjalf.patch.lay(s.gpa, shapes[0..pieces.len], text, size, look.leading, widths, &laid_rows) catch return null;
+    var whole = true;
     for (laid_rows.items) |r| {
-        s.patches.rows.append(s.gpa, .{
+        var row: Row = .{
             .piece = b.marks.items()[pieces[r.hull]].key,
             .from = r.from,
             .to = r.to,
             .left = r.left,
             .baseline = r.baseline,
-        }) catch return null;
+            .first = @intCast(s.patches.placed.items.len),
+        };
+        row.pen = place(s, c, page, px, text[r.from..r.to], &whole) catch return null;
+        row.count = @intCast(s.patches.placed.items.len - row.first);
+        s.patches.rows.append(s.gpa, row) catch return null;
     }
     const laid: Laid = .{
         .anchor = anchor,
-        .text = hash,
+        .whole = whole,
+        .text = key,
         .px = px,
         .face = face,
         .first = first,
@@ -453,6 +484,10 @@ pub fn drawPatches(s: *Session, v: *View, b: *Buffer, index: u32, range: View.Vi
     if (!any) return;
     const c = s.chrome orelse return;
     if (c.atlas == 0) return;
+    if (s.patches.generation != c.fonts.atlas.generation) {
+        s.patches.forget();
+        s.patches.generation = c.fonts.atlas.generation;
+    }
 
     // The patch being typed shows what is typed, in place, and where the
     // next letter goes -- in the window it is being typed in.
@@ -463,8 +498,7 @@ pub fn drawPatches(s: *Session, v: *View, b: *Buffer, index: u32, range: View.Vi
         const live = typed != null and typed.? == mark.anchor;
         const text = if (live) s.note.items else mark.text;
         const look = lookOf(s, b, index, mark.anchor) orelse Look{ .anchor = mark.anchor, .doc = 0, .object = 0, .size = guessedSize(mark) };
-        const laid = laidFor(s, b, mark.anchor, text, look, v.zoom) orelse continue;
-        const page: ?*const Face = if (faceOf(s, look.doc, look.object)) |f| (if (f.state == .ready) f else null) else null;
+        const laid = laidFor(s, b, mark.anchor, text, live, look, v.zoom) orelse continue;
         const w = v.windowBox(mark.page, mark.box);
         // The caret is after the last letter laid: on the first row that
         // ends where the laid text does, which is the first row when there
@@ -479,50 +513,55 @@ pub fn drawPatches(s: *Session, v: *View, b: *Buffer, index: u32, range: View.Vi
         defer over.popClip();
         for (s.patches.rows.items[laid.first..][0..laid.count], 0..) |row, r| {
             if (row.piece != mark.key) continue;
-            const origin: gelgja.Point = .{
-                .x = w.min_x + (row.left - mark.box.min_x) * v.zoom,
-                .y = w.min_y + (mark.box.max_y - row.baseline) * v.zoom,
-            };
-            const pen = try setRow(c, over, page, laid, text[row.from..row.to], origin);
+            const x = @round(w.min_x + (row.left - mark.box.min_x) * v.zoom);
+            const y = @round(w.min_y + (mark.box.max_y - row.baseline) * v.zoom);
+            for (s.patches.placed.items[row.first..][0..row.count]) |g| {
+                const dst: Bounds = .fromRect(x + g.dst.min_x, y + g.dst.min_y, x + g.dst.max_x, y + g.dst.max_y);
+                // Twice: a book face's thin stems at a reading size come
+                // out of the coverage atlas a mid grey, where the page's own
+                // rasteriser draws them near black, and a correction lighter
+                // than the words around it reads as a different hand. Two
+                // coverages are one darker one.
+                try over.glyph(dst, c.atlas, g.src, ink);
+                try over.glyph(dst, c.atlas, g.src, ink);
+            }
             if (caret != null and caret.? == r) {
                 const h = laid.px;
-                try over.fill(.fromRect(pen, @round(origin.y) - h * 0.75, pen + @max(1, h / 14), @round(origin.y) + h * 0.2), ink);
+                try over.fill(.fromRect(x + row.pen, y - h * 0.75, x + row.pen + @max(1, h / 14), y + h * 0.2), ink);
             }
         }
         if (live and laid.end < text.len) s.status = "the correction runs past its patch -- what does not fit is not shown";
     }
 }
 
-/// One row of a correction, from the pen at its baseline in window pixels.
-/// Returns where the pen finished.
-fn setRow(c: anytype, over: *DrawList, page: ?*const Face, laid: Laid, text: []const u8, origin: gelgja.Point) !f32 {
+/// One row of a correction, placed in the atlas against an origin on a
+/// whole pixel at its baseline, onto `placed`. Returns where the pen
+/// finished; `whole` goes false when a glyph would not fit in the atlas.
+fn place(s: *Session, c: anytype, page: ?*const Face, px: f32, text: []const u8, whole: *bool) !f32 {
     const fonts = &c.fonts;
-    const fallback = c.face;
-    const base_y = @round(origin.y);
-    var pen = origin.x;
+    var pen: f32 = 0;
     var it = (std.unicode.Utf8View.init(text) catch return pen).iterator();
     while (it.nextCodepoint()) |cp| {
-        const set = setOf(fonts, page, fallback, cp);
-        defer pen += set.advance * laid.px;
+        const set = setOf(fonts, page, c.face, cp);
+        defer pen += set.advance * px;
         if (cp == ' ' or set.glyph == 0) continue;
         const at = fonts.atlas.position(pen);
-        const cell = (try fonts.atlas.get(fonts.gpa, fonts.face(set.face), set.face, set.glyph, laid.px, at.bucket)) orelse continue;
+        const cell = (try fonts.atlas.get(fonts.gpa, fonts.face(set.face), set.face, set.glyph, px, at.bucket)) orelse {
+            whole.* = false;
+            continue;
+        };
         if (cell.isBlank()) continue;
         const x0 = at.pixel + @as(f32, @floatFromInt(cell.left));
-        const y0 = base_y - @as(f32, @floatFromInt(cell.top));
-        const dst: Bounds = .fromRect(x0, y0, x0 + @as(f32, @floatFromInt(cell.w)), y0 + @as(f32, @floatFromInt(cell.h)));
-        const src: Bounds = .fromRect(
-            @floatFromInt(cell.x),
-            @floatFromInt(cell.y),
-            @as(f32, @floatFromInt(cell.x)) + @as(f32, @floatFromInt(cell.w)),
-            @as(f32, @floatFromInt(cell.y)) + @as(f32, @floatFromInt(cell.h)),
-        );
-        // Twice: a book face's thin stems at a reading size come out of the
-        // coverage atlas a mid grey, where the page's own rasteriser draws
-        // them near black, and a correction lighter than the words around
-        // it reads as a different hand. Two coverages are one darker one.
-        try over.glyph(dst, c.atlas, src, ink);
-        try over.glyph(dst, c.atlas, src, ink);
+        const y0 = -@as(f32, @floatFromInt(cell.top));
+        try s.patches.placed.append(s.gpa, .{
+            .dst = .fromRect(x0, y0, x0 + @as(f32, @floatFromInt(cell.w)), y0 + @as(f32, @floatFromInt(cell.h))),
+            .src = .fromRect(
+                @floatFromInt(cell.x),
+                @floatFromInt(cell.y),
+                @as(f32, @floatFromInt(cell.x)) + @as(f32, @floatFromInt(cell.w)),
+                @as(f32, @floatFromInt(cell.y)) + @as(f32, @floatFromInt(cell.h)),
+            ),
+        });
     }
     return pen;
 }
