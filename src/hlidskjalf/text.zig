@@ -133,6 +133,18 @@ pub const Box = struct {
     pub fn middle(b: Box) f32 {
         return (b.box.min_x + b.box.max_x) * 0.5;
     }
+
+    /// How far down the glyph's ink can reach: past its box, whose fifth of
+    /// the size under the baseline (`build`) is a caret's and stops short
+    /// of a parenthesis's quarter in Computer Modern or a `g` in Times. To
+    /// three tenths, where anything set in a book face ends. What a patch
+    /// covers, so the descenders of the words it hides do not show as grey
+    /// dashes under its foot. A turned glyph descends across the page, and
+    /// its box is all there is.
+    pub fn inkFoot(b: Box) f32 {
+        if (b.turn != .none) return b.box.min_y;
+        return b.box.min_y - @max(0, b.base - b.box.min_y) * 0.5;
+    }
 };
 
 /// Which way a baseline runs up or down the page: a margin stamp, a rotated
@@ -1945,6 +1957,16 @@ test "a byte of the page's text goes back to the glyph that wrote it" {
     // The newline was written by nobody, so it belongs to the glyph before
     // it -- a match that starts on a line break still has to be drawn.
     try testing.expectEqualStrings("c", page.stringOf(page.boxes[page.glyphAt(3).?]));
+}
+
+test "a glyph's ink reaches three tenths of its size under the baseline, past its box" {
+    // Size ten on a baseline at 700: the box stops two points under it, a
+    // parenthesis three under would not.
+    const glyph: Box = .{ .box = .fromRect(100, 698, 106, 707.5), .base = 700 };
+    try testing.expectEqual(@as(f32, 697), glyph.inkFoot());
+    // A turned glyph's box is all there is.
+    const turned: Box = .{ .box = .fromRect(98, 700, 107.5, 706), .base = 700, .turn = .up };
+    try testing.expectEqual(@as(f32, 700), turned.inkFoot());
 }
 
 test "a patch says its correction in place of the glyphs under it, and nothing else moves" {

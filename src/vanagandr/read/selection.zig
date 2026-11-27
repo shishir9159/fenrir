@@ -66,8 +66,10 @@ pub fn carryCursor(s: *Session, v: *View, at: View.Position) void {
 
 /// One box on one page: what a selection and a highlight are made of.
 /// `column` is the text map's for the line the box is on, which is where a
-/// patch's hull splits (`hlidskjalf.patch.hulls`); nothing else asks it.
-pub const PageBox = struct { page: u32, box: Bounds, column: u32 = 0 };
+/// patch's hull splits (`hlidskjalf.patch.hulls`), and `depth` how much
+/// further down than the box its glyphs' ink can reach (`Box.inkFoot`),
+/// which a patch covers and a highlight does not; nothing else asks either.
+pub const PageBox = struct { page: u32, box: Bounds, column: u32 = 0, depth: f32 = 0 };
 
 /// The glyphs between two text positions, as one box per line per page.
 ///
@@ -106,8 +108,17 @@ pub fn selectionBoxes(
             if (lo >= hi) continue;
 
             var box: Bounds = .empty;
-            for (glyphs[lo..hi]) |g| box = box.unionWith(g.box);
-            if (!box.isEmpty()) try out.append(s.gpa, .{ .page = page, .box = box, .column = map.lines[line].column });
+            var foot = std.math.inf(f32);
+            for (glyphs[lo..hi]) |g| {
+                box = box.unionWith(g.box);
+                foot = @min(foot, g.inkFoot());
+            }
+            if (!box.isEmpty()) try out.append(s.gpa, .{
+                .page = page,
+                .box = box,
+                .column = map.lines[line].column,
+                .depth = @max(0, box.min_y - foot),
+            });
         }
     }
 }

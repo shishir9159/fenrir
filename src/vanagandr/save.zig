@@ -562,7 +562,9 @@ fn writePatch(
     const found_type = try letteringOf(a, w.doc, list[head.page], head);
     var setting: Lettering = found_type orelse .{
         .font = .{ .num = 0, .gen = 0 },
-        .size = if (head.insets.rise > 0) @max(4, @min(head.insets.rise / 0.95, 24)) else 10,
+        // A line under a patch is 1.05 of its size: three quarters over the
+        // baseline, three tenths under (`text.Box.inkFoot`).
+        .size = if (head.insets.rise > 0) @max(4, @min(head.insets.rise / 1.05, 24)) else 10,
         .leading = 0,
         .letters = &.{},
     };

@@ -179,7 +179,13 @@ pub fn fromSelection(s: *Session, text: ?[]const u8) void {
     defer lines.deinit(s.gpa);
     var hulls: std.ArrayList(Hull) = .empty;
     defer hulls.deinit(s.gpa);
-    for (boxes.items) |pb| lines.append(s.gpa, .{ .page = pb.page, .column = pb.column, .box = pb.box }) catch return;
+    for (boxes.items) |pb| {
+        // Down to where the ink can reach, not the caret's box: a hidden
+        // word's descenders showed under the patch's foot as grey dashes.
+        var box = pb.box;
+        box.min_y -= pb.depth;
+        lines.append(s.gpa, .{ .page = pb.page, .column = pb.column, .box = box }) catch return;
+    }
     hlidskjalf.patch.hulls(s.gpa, lines.items, whole, &hulls) catch return;
 
     const b = s.buffer(v.buffer);
@@ -333,10 +339,12 @@ fn lookOf(s: *Session, b: *Buffer, index: u32, anchor: u64) ?Look {
 }
 
 /// A size for a patch over no text the map knows: a line of it, when the
-/// hull says how tall a line is, and ten points when it does not.
+/// hull says how tall a line is, and ten points when it does not. A line
+/// under a patch is three quarters of its size over the baseline and three
+/// tenths under (`text.Box.inkFoot`).
 fn guessedSize(m: Marks.Mark) f32 {
-    if (m.insets.rise > 0) return m.insets.rise / 0.95;
-    if (m.box.height() < 30) return @max(m.box.height() / 0.95, 4);
+    if (m.insets.rise > 0) return m.insets.rise / 1.05;
+    if (m.box.height() < 30) return @max(m.box.height() / 1.05, 4);
     return 10;
 }
 
@@ -563,19 +571,53 @@ fn place(s: *Session, c: anytype, page: ?*const Face, px: f32, text: []const u8,
     return pen;
 }
 
+/// A hull in the window, in pixels: its box, where its first line begins
+/// and its last ends, and where the first line's band ends (`a`) and the
+/// last's begins (`z`).
+const Edges = struct {
+    left: f32,
+    right: f32,
+    top: f32,
+    foot: f32,
+    head: f32,
+    tail: f32,
+    a: f32,
+    z: f32,
+
+    /// `w` is the hull's box in the window and `k` points to pixels. The
+    /// box goes out to whole pixels: an edge that half covers a row of
+    /// pixels lets half the ink in it through, and a hidden word's
+    /// descender in that row showed under the foot as a grey dash. The
+    /// bands' ends are rounded, so the three meet without a seam. Where the
+    /// first line begins and the last ends stay where the words do.
+    fn of(h: Hull, w: Bounds, k: f32) Edges {
+        const i = h.insets;
+        const left = @floor(w.min_x);
+        const right = @max(left, @ceil(w.max_x));
+        const top = @floor(w.min_y);
+        const foot = @max(top, @ceil(w.max_y));
+        const a = if (i.rise > 0) std.math.clamp(@round(w.min_y + i.rise * k), top, foot) else top;
+        return .{
+            .left = left,
+            .right = right,
+            .top = top,
+            .foot = foot,
+            .head = if (i.head > 0) std.math.clamp(w.min_x + i.head * k, left, right) else left,
+            .tail = if (i.tail > 0) std.math.clamp(w.max_x - i.tail * k, left, right) else right,
+            .a = a,
+            .z = if (i.fall > 0) std.math.clamp(@round(w.max_y - i.fall * k), a, foot) else foot,
+        };
+    }
+};
+
 /// A hull, opaque: the first line from where it begins, the lines between
-/// across the column, and the last line to where it ends. `w` is the hull's
-/// box in the window and `k` points to pixels.
+/// across the column, and the last line to where it ends. A rectangle is
+/// the middle band alone.
 pub fn body(over: *DrawList, h: Hull, w: Bounds, k: f32, fill: Color) !void {
-    const i = h.insets;
-    // Where the first line's band ends and the last line's begins, on a
-    // whole pixel, so the three meet without a seam. A rectangle has
-    // neither, and is the middle band alone.
-    const a = if (i.rise > 0) std.math.clamp(@round(w.min_y + i.rise * k), w.min_y, w.max_y) else w.min_y;
-    const z = if (i.fall > 0) std.math.clamp(@round(w.max_y - i.fall * k), a, w.max_y) else w.max_y;
-    if (a > w.min_y) try over.fill(.fromRect(w.min_x + i.head * k, w.min_y, w.max_x, a), fill);
-    if (z > a) try over.fill(.fromRect(w.min_x, a, w.max_x, z), fill);
-    if (w.max_y > z) try over.fill(.fromRect(w.min_x, z, w.max_x - i.tail * k, w.max_y), fill);
+    const e: Edges = .of(h, w, k);
+    if (e.a > e.top) try over.fill(.fromRect(e.head, e.top, e.right, e.a), fill);
+    if (e.z > e.a) try over.fill(.fromRect(e.left, e.a, e.right, e.z), fill);
+    if (e.foot > e.z) try over.fill(.fromRect(e.left, e.z, e.tail, e.foot), fill);
 }
 
 // -- tests --------------------------------------------------------------------
@@ -606,6 +648,14 @@ test "a hull is drawn as three bands: the first line, the lines between, the las
     over.reset(.fromRect(0, 0, 800, 800));
     try body(&over, .{ .box = h.box }, w, 2, .white);
     try testing.expectEqual(@as(usize, 1), over.instances.items.len);
+
+    // Off the pixel grid, the box goes out to whole pixels, so no row of
+    // the ink under its edge is half covered; where the first line begins
+    // and the last ends stay put.
+    over.reset(.fromRect(0, 0, 800, 800));
+    try body(&over, h, .fromRect(10.4, 20.3, 946.6, 112.2), 2, .white);
+    try testing.expectEqual([4]f32{ 266.4, 20, 947, 40 }, over.instances.items[0].dst);
+    try testing.expectEqual([4]f32{ 10, 92, 666.6, 113 }, over.instances.items[2].dst);
 }
 
 const fixtures = @import("fixtures.zig");
@@ -635,6 +685,12 @@ test "s hides a selection under one patch, typed on the page, kept on enter and 
     try testing.expectEqual(Marks.Kind.patch, piece.kind);
     try testing.expect(piece.insets.head > 0);
     try testing.expect(piece.insets.tail > 0);
+    // Down to where the last line's ink can reach, three tenths of its size
+    // under the baseline at 660, not its box's fifth: a hidden word's
+    // descenders showed under the foot. The first line's head is cut as
+    // deep, so its own descenders show.
+    try testing.expectApproxEqAbs(@as(f32, 657), piece.box.min_y, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 10.5), piece.insets.rise, 0.01);
     try testing.expect(s.view().anchor == null);
     // Typed on the page: the bar says a patch is being typed, not what.
     for ("the") |ch| _ = s.apply(.{ .note_char = ch });
