@@ -482,8 +482,7 @@ pub fn drawPatches(s: *Session, v: *View, b: *Buffer, index: u32, range: View.Vi
         const w = v.windowBox(mark.page, mark.box);
         try body(over, mark.hull(), w, v.zoom, paperOf(mark.color));
         if (editing and in_focus and s.focus_mark == mark.key) {
-            const pad = 2.0;
-            try over.border(.fromRect(w.min_x - pad, w.min_y - pad, w.max_x + pad, w.max_y + pad), .all(2), 2, .{ .r = 0.3, .g = 0.3, .b = 0.3, .a = 1 });
+            try outline(over, mark.hull(), w, v.zoom, 2, .{ .r = 0.3, .g = 0.3, .b = 0.3, .a = 1 });
         }
     }
     if (!any) return;
@@ -620,6 +619,39 @@ pub fn body(over: *DrawList, h: Hull, w: Bounds, k: f32, fill: Color) !void {
     if (e.foot > e.z) try over.fill(.fromRect(e.left, e.z, e.tail, e.foot), fill);
 }
 
+/// The patch in hand in edit mode, outlined along its own eight edges, `t`
+/// pixels thick, and not round its box. The author's: a rectangle round a
+/// patch cut at two corners framed the words beside it as if they were in
+/// the patch. Every edge is across or up and down, so each is one fill; a
+/// cut adds two.
+///
+/// Outside the patch, but for the edge under the first line's head and
+/// the one over the last line's tail, which are inside it, in the leading
+/// between its lines. Outside, those two ran through the descenders of the
+/// words before the patch and the ascenders of those after it, which come
+/// to within a pixel of the cuts at a reading zoom. The two edges down the
+/// cuts are outside, in the space between words.
+pub fn outline(over: *DrawList, h: Hull, w: Bounds, k: f32, t: f32, color: Color) !void {
+    const e: Edges = .of(h, w, k);
+    const i = h.insets;
+    const head_cut = i.head > 0 and i.rise > 0;
+    const tail_cut = i.tail > 0 and i.fall > 0;
+    try over.fill(.fromRect(e.head - t, e.top - t, e.right + t, e.top), color);
+    try over.fill(.fromRect(e.right, e.top - t, e.right + t, if (tail_cut) e.z else e.foot + t), color);
+    try over.fill(.fromRect(e.left - t, e.foot, e.tail + t, e.foot + t), color);
+    try over.fill(.fromRect(e.left - t, if (head_cut) e.a else e.top - t, e.left, e.foot + t), color);
+    if (head_cut) {
+        // Under the first line's head, and up where the first line begins.
+        try over.fill(.fromRect(e.left - t, e.a, e.head, e.a + t), color);
+        try over.fill(.fromRect(e.head - t, e.top - t, e.head, e.a), color);
+    }
+    if (tail_cut) {
+        // Over the last line's tail, and down where the last line ends.
+        try over.fill(.fromRect(e.tail, e.z - t, e.right + t, e.z), color);
+        try over.fill(.fromRect(e.tail, e.z - t, e.tail + t, e.foot + t), color);
+    }
+}
+
 // -- tests --------------------------------------------------------------------
 
 const testing = std.testing;
@@ -656,6 +688,45 @@ test "a hull is drawn as three bands: the first line, the lines between, the las
     try body(&over, h, .fromRect(10.4, 20.3, 946.6, 112.2), 2, .white);
     try testing.expectEqual([4]f32{ 266.4, 20, 947, 40 }, over.instances.items[0].dst);
     try testing.expectEqual([4]f32{ 10, 92, 666.6, 113 }, over.instances.items[2].dst);
+}
+
+test "the patch in hand is outlined along its eight edges, not round its box" {
+    const gpa = testing.allocator;
+    var over: DrawList = .init(gpa, .fromRect(0, 0, 1000, 800));
+    defer over.deinit();
+
+    const h: Hull = .{
+        .box = .fromRect(72, 654, 540, 700),
+        .insets = .{ .head = 128, .tail = 140, .rise = 10, .fall = 10 },
+    };
+    const w: Bounds = .fromRect(10, 20, 10 + 468 * 2, 20 + 46 * 2);
+    try outline(&over, h, w, 2, 2, .black);
+    // Top, right, foot, left, and two for each cut.
+    try testing.expectEqual(@as(usize, 8), over.instances.items.len);
+    // The author's: a frame round the box ran over the first line's head
+    // and past the last line's tail, as though they were patched too.
+    // Nothing is drawn where it ran: above the head and left of it, under
+    // the tail and right of it. Nor in the foot of the head or the top of
+    // the tail, where the words' descenders and ascenders are: an edge
+    // outside the cut there ran through them.
+    for (over.instances.items) |inst| {
+        const d = inst.dst;
+        for ([_][2]f32{ .{ 100, 19 }, .{ 9, 25 }, .{ 800, 113 }, .{ 947, 100 }, .{ 200, 39 }, .{ 800, 93 } }) |p| {
+            try testing.expect(!(p[0] > d[0] and p[0] < d[2] and p[1] > d[1] and p[1] < d[3]));
+        }
+    }
+    // Under the head inside the patch, and up where the first line begins
+    // outside it; the same over the tail and down where the last ends.
+    try testing.expectEqual([4]f32{ 8, 40, 266, 42 }, over.instances.items[4].dst);
+    try testing.expectEqual([4]f32{ 264, 18, 266, 40 }, over.instances.items[5].dst);
+    try testing.expectEqual([4]f32{ 666, 90, 948, 92 }, over.instances.items[6].dst);
+    try testing.expectEqual([4]f32{ 666, 90, 668, 114 }, over.instances.items[7].dst);
+
+    // A rectangle is four edges.
+    over.reset(.fromRect(0, 0, 1000, 800));
+    try outline(&over, .{ .box = h.box }, w, 2, 2, .black);
+    try testing.expectEqual(@as(usize, 4), over.instances.items.len);
+    try testing.expectEqual([4]f32{ 8, 18, 948, 20 }, over.instances.items[0].dst);
 }
 
 const fixtures = @import("fixtures.zig");
