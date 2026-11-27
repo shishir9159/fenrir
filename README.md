@@ -21,9 +21,8 @@ run the reader, and one network fetch on the first build for the two libraries
 this project links on purpose.
 
 ```
-git clone <this repository> fenrir && cd fenrir
-zig build                 # zig-out/debug-both/bin/fenrir
-zig build test            # the whole suite
+git clone https://github.com/shishir9159/fenrir.git && cd fenrir
+zig build
 zig-out/debug-both/bin/fenrir paper.pdf
 ```
 
