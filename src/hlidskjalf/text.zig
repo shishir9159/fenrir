@@ -16,8 +16,8 @@
 //! indices, so if the two columns of a paper were interleaved down the page,
 //! dragging over a paragraph in the left column would take in whatever the
 //! right column had at the same heights. `findGutters` is what stops that,
-//! and `findBands` stops it on the pages where a full-width figure or caption
-//! crosses the gutter and no gutter runs the height of the page.
+//! and `findBands` stops it on the pages where a full-width figure, caption
+//! or title crosses the gutter, and keeps those lines whole, in no column.
 //!
 //! ## What a box is
 //!
@@ -658,7 +658,9 @@ fn gapIsSpace(prev: Box, next: Box) bool {
 /// into one line at every height, and a drag down the left column selecting
 /// the right one too. The author reported that as a regression of the
 /// column work; `findBands` is the fix. Do not go back to one set of
-/// gutters for the page.
+/// gutters for the page. When a gutter does run the height of the page and
+/// only a title crosses it, the title is still a band of its own: cut at
+/// the gutter, its two halves were read a column apart.
 ///
 /// Text turned up or down the page is read last, in its own direction: see
 /// `groupTurned`.
@@ -1024,12 +1026,12 @@ const Band = struct {
 /// Cuts a page, sorted top to bottom, into bands, with each band's gutters.
 ///
 /// A page with a gutter down its whole height is one band, exactly as it was
-/// read before there were bands, and nothing below runs for it. Otherwise the
-/// page is searched for the *stretch* of rows a gutter runs down -- the rows
-/// under a full-width figure and its caption -- and that stretch is a band
-/// with whatever gutters `findGutters` finds in it alone. Above and below it
-/// are searched the same way, so columns, a wide table and columns again are
-/// three bands.
+/// read before there were bands, less the lines across the gutter at its
+/// head and foot (`headAndFoot`). Otherwise the page is searched for the
+/// *stretch* of rows a gutter runs down -- the rows under a full-width
+/// figure and its caption -- and that stretch is a band with whatever
+/// gutters `findGutters` finds in it alone. Above and below it are searched
+/// the same way, so columns, a wide table and columns again are three bands.
 ///
 /// A band's gutter has to pass every test a page's does, run on the band.
 /// The band has to be a quarter of the page tall as well, which is what keeps
@@ -1038,7 +1040,7 @@ fn findBands(boxes: []const Box, out: *[max_bands]Band) []const Band {
     var whole: Band = .{ .end = @intCast(boxes.len) };
     whole.n = @intCast(findGutters(boxes, &whole.gutters).len);
     out[0] = whole;
-    if (whole.n != 0) return out[0..1];
+    if (whole.n != 0) return headAndFoot(boxes, whole, out);
 
     var rows_buf: [max_rows + 1]u32 = undefined;
     const rows = rowStarts(boxes, &rows_buf) orelse return out[0..1];
@@ -1053,6 +1055,56 @@ fn findBands(boxes: []const Box, out: *[max_bands]Band) []const Band {
         return out[0..1];
     }
     return out[0..list.len];
+}
+
+/// A page whose gutter runs its height, as up to three bands: the lines
+/// across the gutter at the head of the page, the columns, and the lines
+/// across it at the foot.
+///
+/// `findGutters` lets a few lines across a gutter, so a paper's title, its
+/// authors, a running head and a centred page number do not close it -- and
+/// then they were cut at it, glyph by glyph: the left half of the title the
+/// first line of the left column and the right half the first of the right,
+/// the whole left column in between. A drag along the title took that
+/// column with it, and a drag from the title down to the authors left the
+/// title half selected. The author reported both: a line across a gutter
+/// is in neither column. Do not hand such a page back as one band.
+///
+/// Only the head and the foot, and the gutter kept as `findGutters` found
+/// it for the page. Searching this page for stretches the way a page with
+/// no such gutter is searched gives up on a column of displayed equations,
+/// whose short lines are not a column of text by `columnsOfText`, and the
+/// two columns beside it fused into one line at every height. A line that
+/// crosses between the head and the foot is an equation set past its
+/// column's edge as often as it is a caption, and stays where it was.
+fn headAndFoot(boxes: []const Box, whole: Band, out: *[max_bands]Band) []const Band {
+    const cuts = whole.cuts();
+    // Most such pages have nothing across the gutter at all, and are done
+    // in one pass over the glyphs rather than a pass to find the rows.
+    if (!crosses(boxes, cuts)) return out[0..1];
+    var rows_buf: [max_rows + 1]u32 = undefined;
+    const rows = rowStarts(boxes, &rows_buf) orelse return out[0..1];
+
+    const last = rows.len - 1;
+    var top: usize = 0;
+    var foot: usize = last;
+    while (top < foot and crosses(boxes[rows[top]..rows[top + 1]], cuts)) top += 1;
+    while (foot > top and crosses(boxes[rows[foot - 1]..rows[foot]], cuts)) foot -= 1;
+    if (top == foot) return out[0..1];
+
+    var n: usize = 0;
+    if (top != 0) {
+        out[n] = .{ .end = rows[top] };
+        n += 1;
+    }
+    out[n] = whole;
+    out[n].end = rows[foot];
+    n += 1;
+    if (foot != last) {
+        out[n] = .{ .end = rows[last] };
+        n += 1;
+    }
+    return out[0..n];
 }
 
 /// Where each row of a sorted page begins, grouped the way `findGutters`
@@ -1905,6 +1957,88 @@ test "columns either side of a full-width block are two bands of columns" {
             }
         }
     }
+}
+
+test "a title across a page-long gutter is one line, in neither column" {
+    // Page 1 of a paper: a title and an author line across the page, two
+    // columns under them, a page number centred on the gutter. Three lines
+    // cross it, few enough that a gutter still runs the height of the page --
+    // which is what used to cut the title in two at the gutter, its right
+    // half read after the whole left column. The author reported it as a
+    // drag along the title that took the left column with it, and a drag
+    // from the title down that left the title half selected. Keep this.
+    const gpa = testing.allocator;
+    const list = try blocksOf(gpa, &.{
+        .{ .top = 700, .count = 2, .per_line = 44, .at = &.{60} },
+        .{ .top = 660, .count = 30, .per_line = 20, .at = &.{ 60, 300 } },
+        .{ .top = 200, .count = 1, .per_line = 4, .at = &.{260} },
+    });
+    defer {
+        gpa.free(list.glyphs);
+        gpa.free(list.cmds);
+    }
+
+    var page = try build(gpa, list);
+    defer page.deinit(gpa);
+
+    // The title and the authors, whole; thirty down the left; thirty down
+    // the right; the page number last, after both columns and in neither.
+    try testing.expectEqual(@as(usize, 2 + 30 + 30 + 1), page.lines.len);
+    for (page.lines[0..2]) |l| {
+        try testing.expect(l.box.min_x < 70 and l.box.max_x > 490);
+        try testing.expectEqual(@as(u32, 44), l.count);
+    }
+    for (page.lines[2..32]) |l| try testing.expect(l.box.max_x < 290);
+    for (page.lines[32..62]) |l| try testing.expect(l.box.min_x > 290);
+    const number = page.lines[62];
+    try testing.expect(number.box.min_x < 280 and number.box.max_x > 280);
+    try testing.expect(number.band != page.lines[2].band);
+    try testing.expect(page.lines[0].band != page.lines[2].band);
+
+    // A press on either half of the title is the same line, and a drag from
+    // it to the left column's first line holds nothing of the right column.
+    try testing.expectEqual(@as(u32, 0), page.lineAt(100, 700));
+    try testing.expectEqual(@as(u32, 0), page.lineAt(450, 700));
+    try testing.expectEqual(@as(u32, 2), page.lineAt(100, 660));
+    try testing.expectEqual(@as(u32, 32), page.lineAt(400, 660));
+}
+
+test "a running head over columns of displayed equations keeps the columns" {
+    // A running head across the gutter; under it two columns that are mostly
+    // short display lines, a page of a proof; one line across the gutter
+    // half way down; and ten lines of prose a column. The head comes out
+    // whole and the columns stay the page's own gutter's. Searched for
+    // stretches instead, the prose is a stretch and the proof above it is
+    // not -- its short lines fail `columnsOfText` -- so the proof's two
+    // columns fused into one line at every height: what an earlier version
+    // of the head-and-foot fix did to page 6 of the author's paper.
+    const gpa = testing.allocator;
+    const wide = [_]f32{ 60, 300 };
+    const short = [_]f32{ 100, 340 };
+    const list = try blocksOf(gpa, &.{
+        .{ .top = 720, .count = 1, .per_line = 44, .at = &.{60} },
+        .{ .top = 700, .count = 3, .per_line = 20, .at = &wide },
+        .{ .top = 658, .count = 7, .per_line = 6, .at = &short },
+        .{ .top = 560, .count = 3, .per_line = 20, .at = &wide },
+        .{ .top = 518, .count = 7, .per_line = 6, .at = &short },
+        .{ .top = 420, .count = 1, .per_line = 44, .at = &.{60} },
+        .{ .top = 406, .count = 10, .per_line = 20, .at = &wide },
+    });
+    defer {
+        gpa.free(list.glyphs);
+        gpa.free(list.cmds);
+    }
+
+    var page = try build(gpa, list);
+    defer page.deinit(gpa);
+
+    // The head whole, and no other line runs from one column into the
+    // other. The line half way down is cut at the gutter as it always was:
+    // a line across it between the head and the foot is left alone.
+    try testing.expect(page.lines[0].box.min_x < 70 and page.lines[0].box.max_x > 490);
+    try testing.expectEqual(@as(u32, 44), page.lines[0].count);
+    for (page.lines[1..]) |l| try testing.expect(l.box.min_x > 270 or l.box.max_x < 310);
+    try testing.expectEqual(@as(usize, 1 + 31 * 2), page.lines.len);
 }
 
 test "a page's text is its lines in reading order, one newline between them" {
