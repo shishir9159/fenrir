@@ -256,6 +256,13 @@ pub const Chrome = struct {
     /// The tooltip, if the pointer has been resting on something long enough.
     /// Last of everything: a popup is on top by being built last.
     pub fn tips(c: *Chrome) !void {
+        // The user saw a hovered icon's tooltip drawn as boxes: a tooltip
+        // takes the font of the scope it is built in, and this one is built
+        // outside every rail, at the base style, whose font is Týr's box
+        // fallback. Every other chrome piece pushes `c.face` for itself;
+        // this one must too. Do not drop the push as redundant.
+        c.ui.pushStyle(.{ .font = c.face });
+        defer c.ui.popStyle();
         return w.tool.tooltips(&c.ui, &c.tip);
     }
 

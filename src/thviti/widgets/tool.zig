@@ -37,6 +37,7 @@ const geom = @import("../../gelgja/geom.zig");
 const paint = @import("../../gelgja/paint.zig");
 
 const Box = @import("../Box.zig");
+const Fonts = @import("../../tyr/Fonts.zig");
 const Icons = @import("../Icons.zig");
 const Theme = @import("../Theme.zig");
 const UI = @import("../UI.zig");
@@ -319,6 +320,33 @@ test "a pressed button shows no tooltip" {
 
     try oneFrame(&ui, &t, &open, .{ .mouse = at, .buttons = .{ .left = true } });
     try testing.expect(tipBox(&ui).?.last_frame < ui.frame_index);
+}
+
+test "a tooltip is set in the font of the scope it is drawn in" {
+    // The user saw tooltips as boxes: the caller built them at the base
+    // style, whose font is the fallback, while the icon under the pointer
+    // had its own. A tooltip inherits its font and must never take the
+    // icon's, so the caller's scope is the only thing that picks it.
+    var ui = scratch();
+    defer ui.deinit();
+    var t: Tips = .{};
+
+    const build = struct {
+        fn go(u: *UI, tips: *Tips) !void {
+            try u.begin(.fromRect(0, 0, 400, 300), .{ .mouse = .{ .x = 12, .y = 12 } });
+            u.next(.{ .w = .px(size), .h = .px(size) });
+            hint(u, tips, try iconButton(u, "b", .{ .font = 3, .text = "B", .px = 16 }, .{}), "Bookmarks");
+            u.pushStyle(.{ .font = 7 });
+            defer u.popStyle();
+            try tooltips(u, tips);
+            u.end();
+        }
+    }.go;
+
+    var n: u32 = 0;
+    while (n < 40) : (n += 1) try build(&ui, &t);
+
+    try testing.expectEqual(@as(Fonts.FontId, 7), tipBox(&ui).?.style.font);
 }
 
 test "a tooltip near an edge is pushed back inside" {
