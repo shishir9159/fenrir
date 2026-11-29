@@ -401,6 +401,48 @@ pub fn fit(c: *Canvas, view: Bounds) void {
     };
 }
 
+// -- page data ------------------------------------------------------------------
+
+/// Takes the cards that the data of `page` holds. A card names its
+/// annotation by a step from the page the data is on, and is put on the
+/// annotation's page, which is where a save writes it again. One that steps
+/// off the document is dropped: there is no page for it to be on.
+pub fn load(c: *Canvas, page: u32, d: pagedata.Data) Allocator.Error!void {
+    for (d.cards) |pc| {
+        const ref = d.references[pc.ref];
+        const on = std.math.cast(u32, @as(i64, page) + ref.step) orelse continue;
+        _ = try c.put(.{
+            .page = on,
+            .name = ref.name,
+            .x = pc.x,
+            .y = pc.y,
+            .w = pc.w,
+            .h = pc.h,
+            .off = pc.off,
+            .own_colour = pc.swatch != null,
+            .swatch = pc.swatch orelse 0,
+        });
+    }
+}
+
+/// The cards that live on `page`, as the data of that page holds them,
+/// named through `refs`, which the data's other sections share. Both are
+/// the caller's, in an arena: the names point into this canvas.
+pub fn cardsOn(c: *const Canvas, a: Allocator, page: u32, refs: *std.ArrayList(pagedata.Reference), out: *std.ArrayList(pagedata.Card)) Allocator.Error!void {
+    for (c.cards.items) |card| {
+        if (card.page != page) continue;
+        try out.append(a, .{
+            .ref = try pagedata.refer(a, refs, 0, card.name),
+            .x = card.x,
+            .y = card.y,
+            .w = card.w,
+            .h = card.h,
+            .off = card.off,
+            .swatch = if (card.own_colour) card.swatch else null,
+        });
+    }
+}
+
 // -- tests --------------------------------------------------------------------
 
 const testing = std.testing;
@@ -590,4 +632,54 @@ test "another program's name is kept past the string it came in" {
     try testing.expect(c.cards.items[i].name.eql(.{ .other = "abc" }));
     try testing.expectEqual(@as(?u32, i), c.find(2, .{ .other = "abc" }));
     try testing.expectEqual(@as(?u32, null), c.find(3, .{ .other = "abc" }));
+}
+
+test "a page's cards go out as page data and come back as the same cards" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var c: Canvas = .init(testing.allocator);
+    defer c.deinit();
+    _ = try c.put(.{ .page = 4, .name = nm(2), .x = -30, .y = 12, .w = 260, .h = 140, .own_colour = true, .swatch = 3 });
+    _ = try c.put(.{ .page = 4, .name = .{ .other = "imported" }, .x = 250, .y = 12, .off = true });
+    _ = try c.put(.{ .page = 5, .name = nm(9), .x = 1, .y = 1 });
+
+    var refs: std.ArrayList(pagedata.Reference) = .empty;
+    var cards: std.ArrayList(pagedata.Card) = .empty;
+    try c.cardsOn(a, 4, &refs, &cards);
+    try testing.expectEqual(@as(usize, 2), cards.items.len);
+    const bytes = try pagedata.encode(a, .{ .references = refs.items, .cards = cards.items });
+
+    var again: Canvas = .init(testing.allocator);
+    defer again.deinit();
+    try again.load(4, try pagedata.decode(a, bytes));
+    try testing.expectEqual(@as(usize, 2), again.cards.items.len);
+    for (again.cards.items, c.cards.items[0..2]) |x, y| {
+        try testing.expect(x.name.eql(y.name));
+        try testing.expectEqual(y.page, x.page);
+        try testing.expectEqual(y.x, x.x);
+        try testing.expectEqual(y.w, x.w);
+        try testing.expectEqual(y.off, x.off);
+        try testing.expectEqual(y.own_colour, x.own_colour);
+        try testing.expectEqual(y.swatch, x.swatch);
+    }
+    // Loading the same data again adds nothing.
+    try again.load(4, try pagedata.decode(a, bytes));
+    try testing.expectEqual(@as(usize, 2), again.cards.items.len);
+}
+
+test "a card stepping off the document is dropped, one stepping within it follows" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const refs = [_]pagedata.Reference{
+        .{ .step = -3, .name = .{ .fenrir = 1 } },
+        .{ .step = 2, .name = .{ .fenrir = 2 } },
+    };
+    const cards = [_]pagedata.Card{ .{ .ref = 0 }, .{ .ref = 1 } };
+    var c: Canvas = .init(testing.allocator);
+    defer c.deinit();
+    try c.load(1, .{ .references = &refs, .cards = &cards });
+    try testing.expectEqual(@as(usize, 1), c.cards.items.len);
+    try testing.expectEqual(@as(u32, 3), c.cards.items[0].page);
 }

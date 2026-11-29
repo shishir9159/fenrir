@@ -664,6 +664,16 @@ fn pieceOf(
         kept.ref = try referTo(a, &refs, r.name);
         try patches.append(a, kept);
     }
+    // The canvas's cards stay as they were, whatever this save did to the
+    // patches beside them: a card whose comment this file lost is a stub
+    // that may come back, and only `:canvas prune` removes it.
+    var cards: std.ArrayList(pagedata.Card) = .empty;
+    for (held.cards) |old| {
+        const r = held.references[old.ref];
+        var kept = old;
+        kept.ref = try pagedata.refer(a, &refs, r.step, r.name);
+        try cards.append(a, kept);
+    }
     if (written) |list| {
         for (list.items) |h| {
             const name: pagedata.Name = if (Library.nameNumber(h.name)) |n| .{ .fenrir = n } else .{ .other = h.name };
@@ -678,7 +688,7 @@ fn pieceOf(
         }
     }
     if (!changed) return null;
-    const bytes = try pagedata.encode(a, .{ .named = @max(plan.named, held.named), .references = refs.items, .patches = patches.items });
+    const bytes = try pagedata.encode(a, .{ .named = @max(plan.named, held.named), .references = refs.items, .cards = cards.items, .patches = patches.items });
     return .{ .private = bytes, .when = plan.when };
 }
 
@@ -690,11 +700,7 @@ fn nameIs(n: pagedata.Name, nm: []const u8) bool {
 }
 
 fn referTo(a: Allocator, refs: *std.ArrayList(pagedata.Reference), name: pagedata.Name) Allocator.Error!u32 {
-    for (refs.items, 0..) |r, i| {
-        if (r.step == 0 and r.name.eql(name)) return @intCast(i);
-    }
-    try refs.append(a, .{ .name = name });
-    return @intCast(refs.items.len - 1);
+    return pagedata.refer(a, refs, 0, name);
 }
 
 /// What a reply answers: the anchor's annotation on its first page, and
@@ -1378,6 +1384,47 @@ test "a patch goes in as a FreeText in the page's own font, its hull in the page
     // Written over in place: the page's data names it once still.
     const later = try pagedata.decode(a, annots.pieceData(&again, (try fenrir.pages.all(&again))[0]).?);
     try testing.expectEqual(@as(usize, 1), later.patches.len);
+}
+
+test "a save that rewrites a page's patches keeps the cards beside them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A page that already holds two cards, one for a comment this file has
+    // no annotation for: a stub.
+    const refs = [_]pagedata.Reference{ .{ .name = .{ .fenrir = 77 } }, .{ .name = .{ .other = "gone" } } };
+    const cards = [_]pagedata.Card{ .{ .ref = 0, .x = 40, .y = -12, .w = 300, .h = 90 }, .{ .ref = 1, .x = 356, .y = -12, .off = true } };
+    const data = try pagedata.encode(a, .{ .named = 77, .references = &refs, .cards = &cards });
+    var hex: std.ArrayList(u8) = .empty;
+    for (data) |byte| try hex.print(a, "{x:0>2}", .{byte});
+    const piece = try std.fmt.allocPrint(a, "<< /Private <{s}> /LastModified (D:20260101000000Z) >>", .{hex.items});
+
+    const drawn = "BT /F1 10 Tf 100 700 Td (Hello world) Tj ET";
+    const stream = try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ drawn.len, drawn });
+    const font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+    var doc = try Document.open(testing.allocator, try fileWith(
+        "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /PieceInfo << /Fenrir 6 0 R >> /LastModified (D:20260101000000Z)",
+        &.{ font, stream, piece },
+    ));
+    defer doc.deinit();
+
+    const hull: annots.Cut = .{ .box = .fromRect(100, 698, 160, 707.5) };
+    var saw = try saved(&doc, .{
+        .anchors = &.{.{ .where = .{ .name = "f78" }, .kind = .patch, .correction = "Hi", .pieces = &.{.{ .page = 0, .cuts = &.{hull} }} }},
+        .when = 1,
+        .named = 78,
+    });
+    defer saw.deinit();
+
+    const later = try pagedata.decode(a, annots.pieceData(&saw, (try fenrir.pages.all(&saw))[0]).?);
+    try testing.expectEqual(@as(usize, 1), later.patches.len);
+    try testing.expectEqual(@as(usize, 2), later.cards.len);
+    try testing.expect(later.references[later.cards[0].ref].name.eql(.{ .fenrir = 77 }));
+    try testing.expectEqual(@as(i32, 40), later.cards[0].x);
+    try testing.expectEqual(@as(u16, 300), later.cards[0].w);
+    try testing.expect(later.references[later.cards[1].ref].name.eql(.{ .other = "gone" }));
+    try testing.expect(later.cards[1].off);
 }
 
 test "an anchor and its comments go in as one annotation and a reply, and are written over by name" {
