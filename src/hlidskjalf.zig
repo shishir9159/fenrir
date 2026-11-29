@@ -37,6 +37,7 @@
 const std = @import("std");
 
 pub const Buffer = @import("hlidskjalf/Buffer.zig");
+pub const Canvas = @import("hlidskjalf/Canvas.zig");
 pub const Layout = @import("hlidskjalf/Layout.zig");
 pub const Marks = @import("hlidskjalf/Marks.zig");
 pub const OneWindow = @import("hlidskjalf/OneWindow.zig");
@@ -55,6 +56,7 @@ pub const Place = View.Place;
 
 test {
     _ = Buffer;
+    _ = Canvas;
     _ = Layout;
     _ = Marks;
     _ = OneWindow;
