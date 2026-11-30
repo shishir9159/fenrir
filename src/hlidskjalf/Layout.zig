@@ -58,6 +58,13 @@ pub const Side = enum { left, right, up, down };
 pub const Pane = union(enum) {
     /// A window onto a document: an index into `views`.
     document: u32,
+    /// The canvas of a document: an index into the session's buffers, not
+    /// into `views`. A canvas has no scroll or cursor of its own to keep in
+    /// a `View`; the cards and the camera are the buffer's, which is what
+    /// lets two windows on one document show one canvas. A view is never
+    /// kept alive for a canvas, and closing a document's last window takes
+    /// its canvas with it.
+    canvas: u32,
     /// A node claimed but not yet pointed at anything, and every row and
     /// column, which hold children rather than content.
     empty,
@@ -66,7 +73,7 @@ pub const Pane = union(enum) {
     pub fn view(p: Pane) ?u32 {
         return switch (p) {
             .document => |v| v,
-            .empty => null,
+            .canvas, .empty => null,
         };
     }
 };
@@ -103,6 +110,11 @@ live: std.ArrayList(bool) = .empty,
 root: u32 = none,
 /// The focused *node*, always a leaf.
 focus: u32 = none,
+/// The view last focused. What `current` is while the canvas has the focus:
+/// the keys that are not the canvas's, and everything that asks "which
+/// document" -- the status bar, the title -- still mean the one it is the
+/// canvas of.
+home: u32 = 0,
 
 pub fn deinit(l: *Layout, gpa: Allocator) void {
     for (l.nodes.items) |*n| {
@@ -122,6 +134,7 @@ pub fn init(l: *Layout, gpa: Allocator, first: View) Allocator.Error!void {
     l.asLeaf(n, .{ .document = v }, none);
     l.root = n;
     l.focus = n;
+    l.home = v;
 }
 
 fn newView(l: *Layout, gpa: Allocator, v: View) Allocator.Error!u32 {
@@ -184,7 +197,14 @@ pub fn current(l: *Layout) *View {
 }
 
 pub fn currentIndex(l: Layout) u32 {
-    return l.nodes.items[l.focus].pane.view().?;
+    return l.nodes.items[l.focus].pane.view() orelse l.home;
+}
+
+/// Focuses a leaf, remembering the view when it holds one. Every change of
+/// focus comes through here.
+fn setFocus(l: *Layout, node: u32) void {
+    l.focus = node;
+    if (l.nodes.items[node].pane.view()) |v| l.home = v;
 }
 
 pub fn viewAt(l: *Layout, index: u32) *View {
@@ -264,30 +284,45 @@ pub fn split(l: *Layout, gpa: Allocator, dir: Direction) Allocator.Error!?u32 {
     errdefer l.live.items[v] = false;
 
     const want: Node.Kind = if (dir == .vertical) .row else .column;
-    const parent = l.nodes.items[leaf].parent;
+    const grown = try l.graft(gpa, leaf, want, .{ .document = v }, false);
+    l.setFocus(grown.fresh);
+    l.arrange(l.nodes.items[l.root].rect);
+    return v;
+}
 
-    // A leaf inside a row being split vertically joins that row rather than
-    // nesting a row inside it. Vim does the same, and it is the difference
-    // between three splits being three equal columns and being a column and
-    // then a column of a column.
+const Grafted = struct {
+    /// The leaf made for the new pane.
+    fresh: u32,
+    /// Where the pane that was in `leaf` is now. Not `leaf` itself when
+    /// that became a row or a column.
+    moved: u32,
+};
+
+/// Puts `pane` in a leaf beside `leaf`, in a row or column (`want`), before
+/// it or after.
+///
+/// A leaf inside a row being split vertically joins that row rather than
+/// nesting a row inside it. Vim does the same, and it is the difference
+/// between three splits being three equal columns and being a column and
+/// then a column of a column.
+fn graft(l: *Layout, gpa: Allocator, leaf: u32, want: Node.Kind, pane: Pane, before: bool) Allocator.Error!Grafted {
+    const parent = l.nodes.items[leaf].parent;
     if (parent != none and l.nodes.items[parent].kind == want) {
         const at = indexOf(l.nodes.items[parent].children.items, leaf).?;
         const fresh = try l.newNode(gpa);
-        l.asLeaf(fresh, .{ .document = v }, parent);
+        l.asLeaf(fresh, pane, parent);
 
         const p = &l.nodes.items[parent];
-        try p.children.insert(gpa, at + 1, fresh);
-        try p.shares.insert(gpa, at + 1, p.shares.items[at] / 2);
-        p.shares.items[at] /= 2;
+        const slot = if (before) at else at + 1;
+        try p.children.insert(gpa, slot, fresh);
+        try p.shares.insert(gpa, slot, p.shares.items[at] / 2);
+        p.shares.items[if (before) at + 1 else at] /= 2;
         // Then everything in this row is made equal again, which is what Vim
         // does by default (`'equalalways'`) and what makes three `<C-w>v` in
         // a row three equal columns rather than a half and two quarters.
         // `<C-w>=` is the same operation asked for by hand.
         even(p);
-
-        l.focus = fresh;
-        l.arrange(l.nodes.items[l.root].rect);
-        return v;
+        return .{ .fresh = fresh, .moved = leaf };
     }
 
     // Otherwise the leaf becomes a row or column of two: itself, moved into a
@@ -296,33 +331,47 @@ pub fn split(l: *Layout, gpa: Allocator, dir: Direction) Allocator.Error!?u32 {
     const fresh = try l.newNode(gpa);
 
     l.asLeaf(moved, l.nodes.items[leaf].pane, leaf);
-    l.asLeaf(fresh, .{ .document = v }, leaf);
+    l.asLeaf(fresh, pane, leaf);
 
     const holder = &l.nodes.items[leaf];
     holder.kind = want;
     holder.pane = .empty;
     holder.children.clearRetainingCapacity();
     holder.shares.clearRetainingCapacity();
-    try holder.children.appendSlice(gpa, &.{ moved, fresh });
+    try holder.children.appendSlice(gpa, if (before) &.{ fresh, moved } else &.{ moved, fresh });
     try holder.shares.appendSlice(gpa, &.{ 0.5, 0.5 });
-
-    l.focus = fresh;
-    l.arrange(l.nodes.items[l.root].rect);
-    return v;
+    return .{ .fresh = fresh, .moved = moved };
 }
 
 /// Closes the focused window. Returns the view index that was freed, or null
 /// when this is the last window -- which is a request to quit, and the
-/// caller's decision rather than this one's.
+/// caller's decision rather than this one's -- or when it was a canvas,
+/// which frees no view.
+///
+/// A document's last window takes its canvas with it: a canvas is a pane
+/// onto a buffer that something has to keep open, and a view is that.
 pub fn close(l: *Layout, gpa: Allocator) ?u32 {
     const leaf = l.focus;
     if (leaf == none or leaf == l.root) return null;
+    if (l.nodes.items[leaf].pane == .canvas) {
+        l.removeLeaf(gpa, leaf);
+        return null;
+    }
 
     const gone = l.nodes.items[leaf].pane.view().?;
+    l.live.items[gone] = false;
+    l.removeLeaf(gpa, leaf);
+    while (l.orphanedCanvas()) |node| l.removeLeaf(gpa, node);
+    return gone;
+}
+
+/// Takes `leaf` out of the tree and gives its space to its neighbours.
+/// Focus stays where it was unless it was in the leaf, or in a node the
+/// collapse below folded away.
+fn removeLeaf(l: *Layout, gpa: Allocator, leaf: u32) void {
+    const had = l.focus;
     const parent = l.nodes.items[leaf].parent;
     const at = indexOf(l.nodes.items[parent].children.items, leaf).?;
-
-    l.live.items[gone] = false;
     l.release(gpa, leaf);
 
     const p = &l.nodes.items[parent];
@@ -338,8 +387,10 @@ pub fn close(l: *Layout, gpa: Allocator) ?u32 {
     // A node with one child left is not a split any more: it becomes that
     // child, which is what gives the space back to the window it was taken
     // from rather than to an arbitrary one.
+    var folded: u32 = none;
     if (p.children.items.len == 1) {
         const survivor = p.children.items[0];
+        folded = survivor;
         const kept = l.nodes.items[survivor];
         l.release(gpa, survivor);
 
@@ -353,18 +404,37 @@ pub fn close(l: *Layout, gpa: Allocator) ?u32 {
         for (into.children.items) |c| l.nodes.items[c].parent = parent;
     }
 
-    l.focus = l.firstLeaf(if (l.nodes.items[parent].kind == .free) l.root else parent);
+    if (had == leaf or had == folded or l.nodes.items[had].kind == .free) {
+        l.setFocus(l.firstLeaf(if (l.nodes.items[parent].kind == .free) l.root else parent));
+    }
     l.arrange(l.nodes.items[l.root].rect);
-    return gone;
+}
+
+/// A canvas whose document no window shows any more.
+fn orphanedCanvas(l: *Layout) ?u32 {
+    for (l.nodes.items, 0..) |n, i| {
+        if (n.kind != .leaf or n.pane != .canvas) continue;
+        const shown = for (l.nodes.items) |m| {
+            if (m.kind != .leaf) continue;
+            const v = m.pane.view() orelse continue;
+            if (l.views.items[v].buffer == n.pane.canvas) break true;
+        } else false;
+        if (!shown and i != l.root) return @intCast(i);
+    }
+    return null;
 }
 
 /// Closes every window but the focused one. `<C-w>o`.
+///
+/// In the canvas that leaves the canvas alone on screen, and the window it
+/// was beside is kept open out of sight (`home`), so that `:canvas off`
+/// has somewhere to come back to.
 pub fn only(l: *Layout, gpa: Allocator) void {
     const keep = l.focus;
     if (keep == none or keep == l.root) return;
 
     const kept = l.nodes.items[keep].pane;
-    const view = kept.view().?;
+    const view = kept.view() orelse l.home;
     for (l.live.items, 0..) |*in_use, i| {
         if (i != view) in_use.* = false;
     }
@@ -385,9 +455,70 @@ pub fn only(l: *Layout, gpa: Allocator) void {
     r.pane = kept;
     r.children.clearRetainingCapacity();
     r.shares.clearRetainingCapacity();
-    l.focus = l.root;
+    l.setFocus(l.root);
+    l.home = view;
     _ = gpa;
     l.arrange(r.rect);
+}
+
+// -- the canvas ---------------------------------------------------------------
+
+/// The canvas leaf, if one is on screen.
+pub fn canvasLeaf(l: Layout) ?u32 {
+    for (l.nodes.items, 0..) |n, i| {
+        if (n.kind == .leaf and n.pane == .canvas) return @intCast(i);
+    }
+    return null;
+}
+
+/// The buffer whose canvas has the focus, or null when a document does.
+pub fn canvasFocused(l: Layout) ?u32 {
+    if (l.focus == none) return null;
+    return switch (l.nodes.items[l.focus].pane) {
+        .canvas => |b| b,
+        else => null,
+    };
+}
+
+/// Moves the focus to the canvas, if one is on screen.
+pub fn focusCanvas(l: *Layout) bool {
+    const node = l.canvasLeaf() orelse return false;
+    l.setFocus(node);
+    return true;
+}
+
+/// Shows the canvas of `buffer` beside the focused window, on the left or
+/// the right, and focuses it. False when there is no room for it.
+///
+/// One canvas at a time: asking again moves it. The window is a window like
+/// any other, and so is the divider between the two: it drags like any
+/// other.
+pub fn openCanvas(l: *Layout, gpa: Allocator, buffer: u32, left: bool) Allocator.Error!bool {
+    l.closeCanvas(gpa);
+    const leaf = l.focus;
+    if (leaf == none) return false;
+    const rect = l.nodes.items[leaf].rect;
+    if (rect.width() / 2 < min_side) return false;
+
+    const grown = try l.graft(gpa, leaf, .row, .{ .canvas = buffer }, left);
+    l.setFocus(grown.fresh);
+    l.arrange(l.nodes.items[l.root].rect);
+    return true;
+}
+
+/// Takes the canvas off the screen. Alone on it, it gives way to the
+/// window it was beside.
+pub fn closeCanvas(l: *Layout, gpa: Allocator) void {
+    const node = l.canvasLeaf() orelse return;
+    if (node == l.root) {
+        const n = &l.nodes.items[node];
+        n.pane = .{ .document = l.home };
+        l.live.items[l.home] = true;
+        l.setFocus(node);
+        l.arrange(n.rect);
+        return;
+    }
+    l.removeLeaf(gpa, node);
 }
 
 /// Gives every child of a node the same share.
@@ -440,7 +571,7 @@ pub fn cycle(l: *Layout, gpa: Allocator, backwards: bool) void {
         (at + order.items.len - 1) % order.items.len
     else
         (at + 1) % order.items.len;
-    l.focus = order.items[next];
+    l.setFocus(order.items[next]);
 }
 
 /// The window in a direction, by geometry rather than by tree position.
@@ -482,7 +613,7 @@ pub fn focusSide(l: *Layout, side: Side) bool {
     }
 
     if (best == none) return false;
-    l.focus = best;
+    l.setFocus(best);
     return true;
 }
 
@@ -491,7 +622,7 @@ pub fn focusSide(l: *Layout, side: Side) bool {
 pub fn focusAt(l: *Layout, p: Point) bool {
     const under = l.viewUnder(p) orelse return false;
     if (under == l.focus) return false;
-    l.focus = under;
+    l.setFocus(under);
     return true;
 }
 
@@ -511,7 +642,7 @@ fn place(l: *Layout, node: u32, rect: Bounds) void {
 
     switch (n.kind) {
         .free => {},
-        .leaf => l.views.items[n.pane.view().?].arrange(rect),
+        .leaf => if (n.pane.view()) |v| l.views.items[v].arrange(rect),
         .row, .column => {
             const vertical = n.kind == .column;
             const total = if (vertical) rect.height() else rect.width();
@@ -1012,4 +1143,121 @@ test "neither window can be dragged below the width a split needs" {
 
     l.moveDivider(l.dividerAt(.{ .x = 500, .y = l.viewAt(a).rect.max_y + 1 }, 4).?, 5000);
     try testing.expectApproxEqAbs(@as(f32, min_side), l.viewAt(b).rect.height(), 1e-3);
+}
+
+test "the canvas goes beside the window, takes the focus, and the window stays current" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var l = try started(gpa, fakePages(&buf, 3));
+    defer l.deinit(gpa);
+    const doc = l.currentIndex();
+
+    try testing.expect(try l.openCanvas(gpa, 0, false));
+    const node = l.canvasLeaf().?;
+    try testing.expectEqual(@as(?u32, 0), l.canvasFocused());
+    try testing.expectEqual(node, l.focus);
+    // Keys that are not the canvas's still mean the document it is the
+    // canvas of, and a canvas is not a window the count counts.
+    try testing.expectEqual(doc, l.currentIndex());
+    try testing.expectEqual(@as(u32, 1), l.count());
+
+    // On the right: the document is the left half, still whole.
+    const d = l.viewAt(doc).rect;
+    const c = l.nodes.items[node].rect;
+    try testing.expect(d.max_x < c.min_x);
+    try testing.expectApproxEqAbs(@as(f32, 1000), c.max_x, 1e-3);
+    try testing.expectApproxEqAbs(d.width(), c.width(), 1.5);
+
+    // Asked again, and the other way, it moves.
+    try testing.expect(try l.openCanvas(gpa, 0, true));
+    const moved = l.nodes.items[l.canvasLeaf().?].rect;
+    try testing.expectEqual(@as(f32, 0), moved.min_x);
+    try testing.expect(l.viewAt(doc).rect.min_x > moved.max_x);
+    var order: std.ArrayList(u32) = .empty;
+    defer order.deinit(gpa);
+    try l.leaves(&order, gpa);
+    try testing.expectEqual(@as(usize, 2), order.items.len);
+
+    // Off, and the document has the whole window back and the focus.
+    l.closeCanvas(gpa);
+    try testing.expectEqual(@as(?u32, null), l.canvasLeaf());
+    try testing.expectEqual(@as(?u32, null), l.canvasFocused());
+    try testing.expectApproxEqAbs(@as(f32, 1000), l.viewAt(doc).rect.width(), 1e-3);
+}
+
+test "closing the canvas leaves focus where it was, and a split beside it joins its row" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var l = try started(gpa, fakePages(&buf, 3));
+    defer l.deinit(gpa);
+    try testing.expect(try l.openCanvas(gpa, 0, false));
+    // Back to the document, and split it: three columns, the new window
+    // and the canvas among them.
+    try testing.expect(l.focusSide(.left));
+    try testing.expectEqual(@as(?u32, null), l.canvasFocused());
+    const b = (try l.split(gpa, .vertical)).?;
+    try testing.expectEqual(@as(u32, 2), l.count());
+    var order: std.ArrayList(u32) = .empty;
+    defer order.deinit(gpa);
+    try l.leaves(&order, gpa);
+    try testing.expectEqual(@as(usize, 3), order.items.len);
+
+    // The second window is the one that was split off and has the focus.
+    l.setFocus(order.items[1]);
+    try testing.expectEqual(b, l.currentIndex());
+    l.closeCanvas(gpa);
+    try testing.expectEqual(b, l.currentIndex());
+    try testing.expectEqual(@as(?u32, null), l.canvasFocused());
+}
+
+test "a document's last window takes its canvas with it" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var l = try started(gpa, fakePages(&buf, 3));
+    defer l.deinit(gpa);
+    const first = l.currentIndex();
+    const second = (try l.split(gpa, .vertical)).?;
+    // The canvas of the second window's buffer, which is the first's too
+    // (a split copies the view): both show buffer 0.
+    try testing.expect(try l.openCanvas(gpa, 0, false));
+    try testing.expect(l.focusSide(.left));
+    try testing.expectEqual(second, l.currentIndex());
+    // One window of the buffer closing order the other, and the canvas.
+    try testing.expectEqual(@as(?u32, second), l.close(gpa));
+    try testing.expect(l.canvasLeaf() != null);
+    try testing.expectEqual(first, l.currentIndex());
+
+    // A canvas is closed from itself, and frees no view.
+    _ = try l.openCanvas(gpa, 0, false);
+    try testing.expectEqual(@as(?u32, null), l.close(gpa));
+    try testing.expectEqual(@as(?u32, null), l.canvasLeaf());
+    try testing.expectEqual(@as(u32, 1), l.count());
+}
+
+test "the canvas alone on the screen keeps its window to come back to" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var l = try started(gpa, fakePages(&buf, 3));
+    defer l.deinit(gpa);
+    const doc = l.currentIndex();
+    try testing.expect(try l.openCanvas(gpa, 0, false));
+    l.only(gpa);
+    try testing.expectEqual(l.root, l.canvasLeaf().?);
+    try testing.expectEqual(@as(f32, 1000), l.nodes.items[l.root].rect.width());
+    // The window is out of sight and still the current one.
+    try testing.expectEqual(doc, l.currentIndex());
+    l.closeCanvas(gpa);
+    try testing.expectEqual(@as(?u32, null), l.canvasLeaf());
+    try testing.expectEqual(doc, l.nodes.items[l.root].pane.document);
+    try testing.expectEqual(@as(f32, 1000), l.viewAt(doc).rect.width());
+}
+
+test "no canvas where there is no room for two windows" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var l = try started(gpa, fakePages(&buf, 3));
+    defer l.deinit(gpa);
+    l.arrange(.fromRect(0, 0, min_side * 1.5, 800));
+    try testing.expect(!try l.openCanvas(gpa, 0, false));
+    try testing.expectEqual(@as(?u32, null), l.canvasLeaf());
 }

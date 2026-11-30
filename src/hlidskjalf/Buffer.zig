@@ -31,6 +31,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const fenrir = @import("../root.zig");
+const Canvas = @import("Canvas.zig");
 const Marks = @import("Marks.zig");
 const text = @import("text.zig");
 
@@ -55,6 +56,11 @@ outline: []const fenrir.outline.Entry = &.{},
 
 /// The highlights, shared by every view. See `Marks`.
 marks: Marks = .{},
+
+/// The comments as cards on a plane, shared by every window onto the
+/// document as the marks are. Null until something asks for it: a document
+/// that is only read has none, and costs nothing.
+canvas: ?Canvas = null,
 
 /// How many views are open on this buffer. A buffer with none is closed.
 views: u32 = 0,
@@ -87,6 +93,7 @@ pub const Map = struct {
 pub fn deinit(b: *Buffer, gpa: Allocator) void {
     for (&b.maps) |*m| m.deinit(gpa);
     b.marks.deinit(gpa);
+    if (b.canvas) |*c| c.deinit();
     gpa.free(b.path);
     b.* = .{};
 }
@@ -134,6 +141,12 @@ pub fn corrected(b: *Buffer, gpa: Allocator, page: u32, map: text.Page) Allocato
     }
     if (on.items.len == 0 or map.isEmpty()) return null;
     return try text.splice(gpa, map, on.items);
+}
+
+/// The canvas, made on first use.
+pub fn canvasOf(b: *Buffer, gpa: Allocator) *Canvas {
+    if (b.canvas == null) b.canvas = .init(gpa);
+    return &b.canvas.?;
 }
 
 pub fn hasMap(b: Buffer, page: u32) bool {

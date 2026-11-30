@@ -11,8 +11,10 @@ const fenrir = @import("fenrir");
 
 const chrome_mod = @import("../chrome.zig");
 const Session = @import("Session.zig");
+const canvas = @import("canvas.zig");
 const selection = @import("selection.zig");
 
+const caps = fenrir.build_options;
 const hlidskjalf = fenrir.hlidskjalf;
 const lyngvi = fenrir.lyngvi;
 const thviti = fenrir.thviti;
@@ -96,6 +98,12 @@ pub fn splitWindow(s: *Session, dir: Layout.Direction) void {
 /// a tabpage with no windows in it is not a thing, so the only question
 /// is whether there is another tabpage to fall back to.
 pub fn closeWindow(s: *Session) bool {
+    // The canvas is a window too: closing it is `:q` there, and the page
+    // it was beside is not a quit.
+    if (s.layout().canvasFocused() != null) {
+        s.layout().closeCanvas(s.gpa);
+        return true;
+    }
     if (s.layout().count() < 2) return closeTab(s);
     s.rememberPlace(s.view());
     _ = s.layout().close(s.gpa);
@@ -106,6 +114,10 @@ pub fn closeWindow(s: *Session) bool {
 /// `--split vh`: the splits a scripted shot asked for.
 pub fn applySplits(s: *Session, spec: []const u8) void {
     for (spec) |c| {
+        if (c == 'c') {
+            if (caps.marks) canvas.show(s, false);
+            continue;
+        }
         splitWindow(s, if (c == 'v') .vertical else .horizontal);
     }
 }

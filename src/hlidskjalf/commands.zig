@@ -79,6 +79,7 @@ pub const Id = enum {
     tabonly,
     tabnext,
     tabprevious,
+    canvas,
     bnext,
     bprevious,
     reload,
@@ -163,6 +164,7 @@ pub const table = [_]Entry{
     .{ .id = .tabnext, .name = "tabnext", .aliases = &.{"tabn"}, .args = "[N]", .icon = "fenrir.chevron_right", .binding = "gt", .about = "the next tabpage, or the Nth" },
     .{ .id = .tabprevious, .name = "tabprevious", .aliases = &.{"tabp"}, .args = "[N]", .icon = "fenrir.chevron_left", .binding = "gT", .about = "the previous tabpage, or the Nth" },
 
+    .{ .id = .canvas, .name = "canvas", .args = "[left|right|off|only]", .icon = "fenrir.panel", .binding = "gc", .about = "the comments as cards on a canvas beside the page" },
     .{ .id = .bnext, .name = "bnext", .aliases = &.{"bn"}, .icon = "fenrir.chevron_right", .binding = "<C-w>n", .about = "show the next open document in this window" },
     .{ .id = .bprevious, .name = "bprevious", .aliases = &.{"bp"}, .icon = "fenrir.chevron_left", .binding = "<C-w>b", .about = "show the previous open document in this window" },
     .{ .id = .reload, .name = "reload", .aliases = &.{"e!"}, .icon = "fenrir.page", .about = "read this document again from its file, whole or not" },

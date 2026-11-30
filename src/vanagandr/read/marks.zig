@@ -1273,6 +1273,13 @@ fn takeAnnots(
     else
         null;
 
+    // The canvas's cards that the page holds. A card is only a place for a
+    // comment, so one whose comment is not in this file comes in as well: it
+    // is a stub the canvas shows, and the annotation may be back.
+    if (data) |d| {
+        if (d.cards.len != 0) try b.canvasOf(s.gpa).load(page, d);
+    }
+
     // A name the page gives twice names neither: §12.5.2 makes `/NM` the
     // page's own, and two annotations under one are two things it cannot
     // tell apart. Both are taken as having none.

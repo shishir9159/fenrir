@@ -17,6 +17,7 @@ const palette_mod = @import("../palette.zig");
 const rails_mod = @import("../rails.zig");
 const settings_page = @import("../settings.zig");
 const Session = @import("Session.zig");
+const canvas_mod = @import("canvas.zig");
 const compare = @import("compare.zig");
 const cursor = @import("cursor.zig");
 const ink = @import("ink.zig");
@@ -228,7 +229,14 @@ fn compose(s: *Session, list: *DrawList, over: *DrawList) !void {
     try s.layout().leaves(&s.order, s.gpa);
 
     for (s.order.items) |leaf| {
-        const v = s.layout().viewAt(s.layout().nodes.items[leaf].pane.view().?);
+        const node = s.layout().nodes.items[leaf];
+        if (caps.marks and node.pane == .canvas) {
+            over.pushClip(node.rect);
+            defer over.popClip();
+            try canvas_mod.draw(s, node.rect, node.pane.canvas, over);
+            continue;
+        }
+        const v = s.layout().viewAt(node.pane.view().?);
         // Everything a window draws is confined to its own rectangle, or
         // a page scrolled past the bottom of one split would appear in
         // the next.
@@ -245,7 +253,7 @@ fn compose(s: *Session, list: *DrawList, over: *DrawList) !void {
     try s.layout().borders(&s.borders, s.gpa);
     for (s.borders.items) |b| try over.fill(b, s.theme.divider);
 
-    if (s.layout().count() > 1) {
+    if (s.layout().count() > 1 or s.layout().canvasLeaf() != null) {
         const focused = s.layout().nodes.items[s.layout().focus].rect;
         try over.border(focused, .all(0), 2, .{
             .r = s.accent.r,

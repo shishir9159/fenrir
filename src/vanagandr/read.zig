@@ -198,7 +198,8 @@ const shot_flags =
 
 const split_flag =
     \\    --split D    Start with the window split: v, h, or a repeat like
-    \\                 vh. Mostly for scripting a screenshot of a layout.
+    \\                 vh, and c for the canvas beside the page. Mostly for
+    \\                 scripting a screenshot of a layout.
     \\
 ;
 
@@ -299,6 +300,7 @@ const window_keys =
     \\
     \\tabpages -- each one its own arrangement of windows:
     \\    gt, gT               the next / previous tabpage
+    \\    gc                   the canvas: the comments as cards beside the page
     \\    <C-w>T               move this window into a tabpage of its own
     \\    the bar at the top   appears as soon as there are two
     \\
@@ -532,7 +534,7 @@ pub fn runWith(ctx: *Context, typed: []const []const u8, comparison: ?Session.Co
                 i += 1;
                 if (i >= args.len) return ctx.fail("--split needs v, h, or a run of them", .{});
                 for (args[i]) |c| {
-                    if (c != 'v' and c != 'h') return ctx.fail("--split wants v and h, not '{c}'", .{c});
+                    if (c != 'v' and c != 'h' and c != 'c') return ctx.fail("--split wants v, h and c, not '{c}'", .{c});
                 }
                 splits = args[i];
             } else if (caps.lua and std.mem.eql(u8, arg, "--clean")) {

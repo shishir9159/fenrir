@@ -133,6 +133,10 @@ cards: std.ArrayList(Card) = .empty,
 /// Owns the text of every `Name.other` a card holds.
 names: std.heap.ArenaAllocator,
 camera: Camera = .{},
+/// Whether the camera has been pointed at the cards. A canvas shown for the
+/// first time frames what it has, rather than showing the plane's origin
+/// and leaving cards off the edge; after that the camera is the reader's.
+framed: bool = false,
 /// The card keys act on. Never an off-canvas card.
 selected: ?u32 = null,
 /// Counts every change a save or a layout must notice: a card added, moved,
@@ -382,8 +386,10 @@ pub fn centreOn(c: *Canvas, i: u32) void {
 }
 
 /// Zooms and pans to show every card with a margin, as `0` does. With none,
-/// the camera goes home.
+/// the camera goes home. Never past the true size: one card alone is not
+/// blown up to fill the pane.
 pub fn fit(c: *Canvas, view: Bounds) void {
+    c.framed = true;
     const all = c.extent();
     if (all.isEmpty()) {
         c.camera = .{};
@@ -397,7 +403,7 @@ pub fn fit(c: *Canvas, view: Bounds) void {
     c.camera = .{
         .x = (all.min_x + all.max_x) / 2,
         .y = (all.min_y + all.max_y) / 2,
-        .zoom = Camera.clamped(@min(zx, zy)),
+        .zoom = Camera.clamped(@min(zx, zy, 1)),
     };
 }
 
@@ -682,4 +688,18 @@ test "a card stepping off the document is dropped, one stepping within it follow
     try c.load(1, .{ .references = &refs, .cards = &cards });
     try testing.expectEqual(@as(usize, 1), c.cards.items.len);
     try testing.expectEqual(@as(u32, 3), c.cards.items[0].page);
+}
+
+test "fit never blows one small card up past its true size, and marks the camera as pointed" {
+    var c: Canvas = .init(testing.allocator);
+    defer c.deinit();
+    try testing.expect(!c.framed);
+    _ = try c.put(.{ .page = 0, .name = nm(1), .x = 300, .y = 200 });
+    c.fit(pane);
+    try testing.expect(c.framed);
+    try testing.expectEqual(@as(f32, 1), c.camera.zoom);
+    // Centred on the card.
+    const mid = c.cards.items[0].centre();
+    try testing.expectEqual(mid.x, c.camera.x);
+    try testing.expectEqual(mid.y, c.camera.y);
 }

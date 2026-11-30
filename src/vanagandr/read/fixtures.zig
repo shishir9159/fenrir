@@ -91,6 +91,7 @@ pub fn closeSession(s: *Session) void {
         s.stroking.deinit(s.gpa);
         s.note.deinit(s.gpa);
         s.patches.deinit(s.gpa);
+        if (caps.splits) s.canvas.deinit(s.gpa);
     }
     if (caps.lua) {
         s.comment_order.deinit(s.gpa);
@@ -118,6 +119,7 @@ pub fn closeSession(s: *Session) void {
     while (i < s.bufferCount()) : (i += 1) {
         const b = s.buffer(i);
         b.marks.deinit(s.gpa);
+        if (b.canvas) |*cv| cv.deinit();
         for (&b.maps) |*m| m.map.deinit(s.gpa);
         s.gpa.free(b.path);
     }

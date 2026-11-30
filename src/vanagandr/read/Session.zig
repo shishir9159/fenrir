@@ -40,6 +40,7 @@ const rails_mod = @import("../rails.zig");
 const settings_page = @import("../settings.zig");
 const watch = @import("../watch.zig");
 
+const canvas_mod = @import("canvas.zig");
 const compare = @import("compare.zig");
 const cursor = @import("cursor.zig");
 const frame = @import("frame.zig");
@@ -299,6 +300,10 @@ pen: if (caps.marks) ink.Pen else void = if (caps.marks) .{} else {},
 /// needs is the same buffer every time.
 stroking: if (caps.marks) std.ArrayList(Point) else void = if (caps.marks) .empty else {},
 
+/// The canvas pane: the line breaks of its cards' text, the pointer's hold
+/// on one, and what it was last worked out from. See `canvas.zig`.
+canvas: if (caps.splits and caps.marks) canvas_mod.State else void = if (caps.splits and caps.marks) .{} else {},
+
 /// The line between two windows, while it is being dragged.
 split_drag: if (caps.splits) ?Layout.Divider else void = if (caps.splits) null else {},
 
@@ -443,6 +448,7 @@ pub fn deinit(s: *Session) void {
     if (s.chrome) |c| c.destroy();
     // After the interface, whose fonts borrow the programs.
     if (caps.marks) s.patches.deinit(s.gpa);
+    if (caps.splits and caps.marks) s.canvas.deinit(s.gpa);
     // Before the buffers: a plugin's last handlers may still read them.
     if (s.plugins) |p| p.destroy();
     if (caps.lua) {
@@ -841,6 +847,11 @@ pub fn execFrom(s: *Session, raw: []const u8, from: Origin) bool {
                 return false;
             }
         },
+        // The canvas is the comments, so it needs splits to sit beside the
+        // page and marks to have any.
+        .canvas => if (caps.splits and caps.marks) {
+            if (!canvas_mod.command(s, args)) return false;
+        } else return s.absent(name),
         .bnext => if (caps.splits) windows.showBuffer(s, 1) else return s.absent(name),
         .bprevious => if (caps.splits) windows.showBuffer(s, -1) else return s.absent(name),
         .reload => {
@@ -1232,6 +1243,7 @@ pub fn apply(s: *Session, cmd: keys.Command) bool {
         },
         .go_tab => |delta| if (caps.splits) windows.goTab(s, delta),
         .window_to_tab => if (caps.splits) windows.windowToTab(s),
+        .toggle_canvas => if (caps.splits and caps.marks) canvas_mod.toggle(s),
 
         .diff_view => |delta| if (caps.compare) compare.turnComparison(s, delta),
         .nudge => |by| if (caps.compare) compare.nudge(s, by),
@@ -1243,17 +1255,23 @@ pub fn apply(s: *Session, cmd: keys.Command) bool {
         // the platform layer multiplied the notch by the system's line
         // count and the display scale, and multiplying again here by a
         // "line" of sixty was what made one notch jump most of a page.
-        .scroll_pixels => |n| v.scroll += n,
-        .scroll_screens => |n| v.scroll += n * v.height() * 0.9,
+        // With the canvas focused these are the camera's: it is the pane the
+        // keys are for, and the page it is beside stays where it is.
+        .scroll_pixels => |n| if (!(caps.splits and caps.marks and canvas_mod.scroll(s, n))) {
+            v.scroll += n;
+        },
+        .scroll_screens => |n| if (!(caps.splits and caps.marks and canvas_mod.scrollScreens(s, n))) {
+            v.scroll += n * v.height() * 0.9;
+        },
         .scroll_with_cursor => |by| cursor.scrollWithCursor(s, by),
         .to_start => v.scroll = 0,
         .to_end => v.scroll = v.maxScroll(),
         .next_page => v.scrollToPage(@min(v.currentPage() + 1, v.pages.len - 1)),
         .previous_page => v.scrollToPage(v.currentPage() -| 1),
 
-        .zoom_by => |f| v.setZoom(v.zoom * f),
+        .zoom_by => |f| if (!(caps.splits and caps.marks and canvas_mod.zoomBy(s, f))) v.setZoom(v.zoom * f),
         .zoom_to => |f| v.setZoom(v.hundredPercent() * f),
-        .fit => |want| v.fitTo(want),
+        .fit => |want| if (!(caps.splits and caps.marks and canvas_mod.fitAll(s))) v.fitTo(want),
 
         // The caret, in every build: `j` and `k` are a line, as in Vim. The
         // author asked for this over light's old tenth of a screen a press;
@@ -1453,6 +1471,10 @@ pub fn pointer(s: *Session, in: lyngvi.Input) void {
     // Before anything else: a gesture that began on the line between two
     // windows belongs to that line until it is let go.
     if (caps.splits and windows.dragSplit(s, in, down, pressed)) return;
+
+    // A card taken hold of, or the plane panned, belongs to the canvas until
+    // it is let go, as a divider's gesture does.
+    if (caps.splits and caps.marks and canvas_mod.pointer(s, in, down)) return;
 
     // Then the pen, which claims the whole gesture the way a divider
     // does -- a stroke that stopped because the pointer crossed a mark or

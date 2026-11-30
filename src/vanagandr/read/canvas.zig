@@ -1,0 +1,586 @@
+//! The canvas pane: a document's comments as cards on a plane, drawn beside
+//! the page they are about.
+//!
+//! The model is `hlidskjalf.Canvas`; this file is what the reader does with
+//! it -- gives every comment a card, draws the cards that are in view, and
+//! turns the pointer and the scroll and zoom keys into a camera and a drag.
+//!
+//! ## What is drawn, and when it is worked out
+//!
+//! Only the cards the pane shows get a box (`Canvas.visible`), as `list.zig`
+//! culls rows. What is worked out on change and held, not per frame:
+//!
+//!   * a card for every comment, and which comment each card is (`sync`);
+//!   * where each card's text breaks into lines (`wrap`), measured at one
+//!     nominal size in canvas points. The breaks are therefore the same at
+//!     every zoom, and zooming re-places glyphs and re-breaks nothing.
+//!
+//! Per frame, a visible card places its lines' glyphs at the zoomed size into
+//! a list the session keeps (`State.glyphs`), cleared and reused. Below
+//! about six pixels a line is a grey bar instead of glyphs.
+//!
+//! ## Focus
+//!
+//! The canvas can have the focus, but `Layout.current` stays the document it
+//! is the canvas of, so everything that asks "which document" -- the status
+//! bar, the title, a plugin -- goes on meaning it. What the focus changes is
+//! where the scroll, zoom and fit commands go: to the camera. **A click, or
+//! a drag of a card, never scrolls the page**; that is the author's rule,
+//! and following a card to its anchor is a command of its own.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const fenrir = @import("fenrir");
+
+const Session = @import("Session.zig");
+
+const gelgja = fenrir.gelgja;
+const hlidskjalf = fenrir.hlidskjalf;
+const lyngvi = fenrir.lyngvi;
+const tyr = fenrir.tyr;
+
+const Bounds = gelgja.Bounds;
+const Point = gelgja.Point;
+const Buffer = hlidskjalf.Buffer;
+const Canvas = hlidskjalf.Canvas;
+const DrawList = fenrir.gleipnir.DrawList;
+const Fonts = tyr.Fonts;
+const Name = hlidskjalf.pagedata.Name;
+
+/// A card's text is set at this size in canvas points, and its edge is this
+/// far from it.
+const text_size: f32 = 13;
+const pad: f32 = 8;
+/// Smaller than this and a line is a bar: the glyphs would be unreadable
+/// and cost an instance each.
+const legible: f32 = 6;
+/// A comment longer than this many lines shows its first. The card is a
+/// fixed size and clips the rest; a thousand-line comment costs a thousand
+/// breaks and nothing more is ever shown of it.
+const max_lines = 64;
+
+/// What the pane was last worked out from. Any difference redoes it.
+const Seen = struct {
+    buffer: u32 = std.math.maxInt(u32),
+    marks: u64 = 0,
+    canvas: u64 = 0,
+    /// The glyph atlas the line breaks were measured against; a new one
+    /// means the font may have changed under them.
+    atlas: u32 = 0,
+    chrome: bool = false,
+};
+
+/// A line of a card's text: a run of its bytes.
+const Line = struct { from: u32, to: u32 };
+/// The lines of one card, in `State.lines`.
+const Laid = struct { first: u32 = 0, count: u32 = 0 };
+
+/// A card in a drag, held by where on it the pointer took hold, so that it
+/// stays under the pointer however far the camera has moved since.
+const Grab = struct { card: u32, dx: f32, dy: f32 };
+
+pub const State = struct {
+    /// The cards in view, in drawing order. Cleared and refilled each frame.
+    visible: std.ArrayList(u32) = .empty,
+    glyphs: std.ArrayList(Fonts.Placed) = .empty,
+    lines: std.ArrayList(Line) = .empty,
+    /// A card at a time, by index.
+    laid: std.ArrayList(Laid) = .empty,
+    /// The comment each card is, by index into the marks' comments, or null
+    /// for a card whose comment this document does not have.
+    comment_of: std.ArrayList(?u32) = .empty,
+    seen: Seen = .{},
+
+    grab: ?Grab = null,
+    /// Where the pointer was last frame, while the middle button pans.
+    panning: ?Point = null,
+    was_down: bool = false,
+    was_middle: bool = false,
+
+    pub fn deinit(st: *State, gpa: Allocator) void {
+        st.visible.deinit(gpa);
+        st.glyphs.deinit(gpa);
+        st.lines.deinit(gpa);
+        st.laid.deinit(gpa);
+        st.comment_of.deinit(gpa);
+    }
+};
+
+// -- cards for comments ---------------------------------------------------------
+
+/// How the canvas names a comment: by its `/NM`, the same way the page data
+/// does. Null for a comment with no name to hold it by, which has nothing
+/// to be written under.
+fn nameOf(b: *const Buffer, n: u64) ?Name {
+    if (b.marks.spelling(n)) |spelled| return if (spelled.len == 0) null else .{ .other = spelled };
+    return .{ .fenrir = n };
+}
+
+/// Gives every comment a card, and finds which comment each card is. A
+/// comment whose card is off the canvas keeps its place; one with no card
+/// is put where the placement rule says.
+///
+/// Cards for comments that have gone are kept, as stubs: the annotation
+/// may come back, and only `:canvas prune` removes a card.
+fn sync(s: *Session, b: *Buffer, index: u32) *Canvas {
+    const c = b.canvasOf(s.gpa);
+    const st = &s.canvas;
+    const at = if (s.chrome) |ch| ch.fonts.atlas.generation else 0;
+    const want: Seen = .{
+        .buffer = index,
+        .marks = b.marks.revision,
+        .canvas = c.revision,
+        .atlas = at,
+        .chrome = s.chrome != null,
+    };
+    if (std.meta.eql(st.seen, want)) return c;
+
+    st.comment_of.clearRetainingCapacity();
+    for (b.marks.comments.items, 0..) |cm, ci| {
+        const name = nameOf(b, cm.name) orelse continue;
+        const first = b.marks.firstLine(s.gpa, cm.anchor) orelse continue;
+        const page = b.marks.items()[first].page;
+        const k = c.add(page, name) catch continue;
+        if (st.comment_of.items.len <= k) {
+            st.comment_of.appendNTimes(s.gpa, null, k + 1 - st.comment_of.items.len) catch continue;
+        }
+        st.comment_of.items[k] = @intCast(ci);
+    }
+    st.comment_of.appendNTimes(s.gpa, null, c.cards.items.len -| st.comment_of.items.len) catch {};
+
+    wrap(s, b, c);
+    // After `add` has had its say: a card made above moved the revision.
+    st.seen = want;
+    st.seen.canvas = c.revision;
+    return c;
+}
+
+/// Breaks every card's text into lines that fit it.
+fn wrap(s: *Session, b: *const Buffer, c: *const Canvas) void {
+    const st = &s.canvas;
+    st.lines.clearRetainingCapacity();
+    st.laid.clearRetainingCapacity();
+    const ch = s.chrome orelse return;
+    const fonts = &ch.fonts;
+    const space = fonts.measure(ch.face, text_size, " ") catch text_size / 4;
+
+    for (c.cards.items, 0..) |card, i| {
+        const first: u32 = @intCast(st.lines.items.len);
+        defer st.laid.append(s.gpa, .{ .first = first, .count = @as(u32, @intCast(st.lines.items.len)) - first }) catch {};
+        const ci = if (i < st.comment_of.items.len) st.comment_of.items[i] else null;
+        const text = if (ci) |k| b.marks.comments.items[k].text else continue;
+        const room = @as(f32, @floatFromInt(card.width())) - 2 * pad;
+
+        var paragraph_from: usize = 0;
+        while (paragraph_from <= text.len) {
+            const paragraph_to = std.mem.indexOfScalarPos(u8, text, paragraph_from, '\n') orelse text.len;
+            breakLines(s, fonts, ch.face, text, paragraph_from, paragraph_to, room, space);
+            if (st.lines.items.len - first >= max_lines) break;
+            paragraph_from = paragraph_to + 1;
+        }
+    }
+}
+
+/// One paragraph, greedily: words go on a line until the next would not fit.
+/// A word wider than the card is a line of its own, and the card clips it.
+fn breakLines(s: *Session, fonts: *Fonts, face: Fonts.FontId, text: []const u8, from: usize, to: usize, room: f32, space: f32) void {
+    const st = &s.canvas;
+    var line_from = from;
+    var line_to = from;
+    var used: f32 = 0;
+    var at = from;
+    while (at < to) {
+        while (at < to and text[at] == ' ') at += 1;
+        const word_from = at;
+        while (at < to and text[at] != ' ') at += 1;
+        if (at == word_from) break;
+        const w = fonts.measure(face, text_size, text[word_from..at]) catch 0;
+        const need = if (line_to == line_from) w else used + space + w;
+        if (need > room and line_to != line_from) {
+            st.lines.append(s.gpa, .{ .from = @intCast(line_from), .to = @intCast(line_to) }) catch return;
+            line_from = word_from;
+            used = w;
+        } else {
+            if (line_to == line_from) line_from = word_from;
+            used = need;
+        }
+        line_to = at;
+    }
+    // An empty paragraph is a blank line, which is how a comment shows its
+    // gaps.
+    st.lines.append(s.gpa, .{ .from = @intCast(line_from), .to = @intCast(line_to) }) catch {};
+}
+
+// -- drawing it -------------------------------------------------------------------
+
+/// The canvas of buffer `index`, in `rect`.
+pub fn draw(s: *Session, rect: Bounds, index: u32, over: *DrawList) !void {
+    const b = s.buffer(index);
+    const c = sync(s, b, index);
+    const st = &s.canvas;
+    const t = s.theme;
+    try over.fill(rect, t.ground);
+    if (!c.framed and c.shown() != 0) c.fit(rect);
+
+    try c.visible(s.gpa, rect, &st.visible);
+    const ch = s.chrome;
+    const px = text_size * c.camera.zoom;
+    const metrics: ?Fonts.Metrics = if (ch) |k| k.fonts.metrics(k.face, px) else null;
+
+    for (st.visible.items) |i| {
+        const card = c.cards.items[i];
+        const box = card.box();
+        const lo = c.camera.toScreen(rect, .{ .x = box.min_x, .y = box.min_y });
+        const hi = c.camera.toScreen(rect, .{ .x = box.max_x, .y = box.max_y });
+        const at: Bounds = .fromRect(lo.x, lo.y, hi.x, hi.y);
+        const radius = @min(6 * c.camera.zoom, 12);
+        try over.rounded(at, .all(radius), t.panel);
+        const chosen = c.selected != null and c.selected.? == i;
+        if (chosen) {
+            try over.border(at, .all(radius), 2, t.accent);
+        } else {
+            try over.border(at, .all(radius), 1, t.border);
+        }
+
+        const known = i < st.comment_of.items.len and st.comment_of.items[i] != null;
+        const k = ch orelse continue;
+        if (k.atlas == 0) continue;
+        const m = metrics.?;
+        const left = at.min_x + pad * c.camera.zoom;
+        over.pushClip(.fromRect(at.min_x + 1, at.min_y + 1, at.max_x - 1, at.max_y - 1));
+        defer over.popClip();
+
+        if (!known) {
+            // A stub: the comment is not in this document, and the card
+            // says so rather than vanishing.
+            try placeLine(s, k, px, "comment not found", left, at.min_y + pad * c.camera.zoom + m.ascent, t.text_dim, over);
+            continue;
+        }
+        const laid = if (i < st.laid.items.len) st.laid.items[i] else Laid{};
+        const comment = s.buffer(index).marks.comments.items[st.comment_of.items[i].?].text;
+        var row: u32 = 0;
+        while (row < laid.count) : (row += 1) {
+            const line = st.lines.items[laid.first + row];
+            const base = at.min_y + pad * c.camera.zoom + m.ascent + @as(f32, @floatFromInt(row)) * m.lineHeight();
+            if (base - m.ascent > at.max_y) break;
+            const words = comment[line.from..line.to];
+            if (words.len == 0) continue;
+            if (px < legible) {
+                const w = @as(f32, @floatFromInt(words.len)) * px * 0.5;
+                try over.fill(.fromRect(left, base - px * 0.6, left + w, base - px * 0.1), .{ .r = t.text_dim.r, .g = t.text_dim.g, .b = t.text_dim.b, .a = 0.5 });
+                continue;
+            }
+            try placeLine(s, k, px, words, left, base, t.text, over);
+        }
+    }
+}
+
+fn placeLine(s: *Session, ch: anytype, px: f32, text: []const u8, x: f32, baseline: f32, color: gelgja.Color, over: *DrawList) !void {
+    const st = &s.canvas;
+    st.glyphs.clearRetainingCapacity();
+    _ = ch.fonts.layout(ch.face, px, text, .{ .x = x, .y = baseline }, &st.glyphs) catch return;
+    for (st.glyphs.items) |g| try over.glyph(g.dst, ch.atlas, g.src, color);
+}
+
+// -- the pointer ----------------------------------------------------------------
+
+/// A press on a card selects it and a drag moves it; the middle button pans.
+/// True when the gesture is the canvas's, and nothing below should see it.
+///
+/// **Neither selects nor scrolls the page.** A click on a card has no effect
+/// on the document's view, and the author asked for it that way: reading
+/// the cards must not move the page out from under the reader. Going to the
+/// anchor is `o`, and a double-click.
+pub fn pointer(s: *Session, in: lyngvi.Input, down: bool) bool {
+    const st = &s.canvas;
+    const node = s.layout().canvasLeaf() orelse {
+        st.grab = null;
+        st.panning = null;
+        return false;
+    };
+    const rect = s.layout().nodes.items[node].rect;
+    const index = s.layout().nodes.items[node].pane.canvas;
+    const c = s.buffer(index).canvasOf(s.gpa);
+    const middle = in.buttons.middle;
+    defer {
+        st.was_down = down;
+        st.was_middle = middle;
+    }
+
+    if (st.grab) |g| {
+        if (down) {
+            const at = c.camera.toCanvas(rect, in.mouse);
+            c.moveTo(g.card, at.x - g.dx, at.y - g.dy);
+        } else st.grab = null;
+        s.view().was_down = down;
+        return true;
+    }
+    if (st.panning) |last| {
+        if (middle) {
+            c.pan(in.mouse.x - last.x, in.mouse.y - last.y);
+            st.panning = in.mouse;
+        } else st.panning = null;
+        return true;
+    }
+
+    if (!rect.contains(in.mouse)) return false;
+    if (middle and !st.was_middle) {
+        st.panning = in.mouse;
+        _ = s.layout().focusAt(in.mouse);
+        return true;
+    }
+    if (down and !st.was_down) {
+        _ = s.layout().focusAt(in.mouse);
+        s.drag = null;
+        const hit = c.hit(rect, in.mouse);
+        c.select(hit);
+        if (hit) |k| {
+            const at = c.camera.toCanvas(rect, in.mouse);
+            const card = c.cards.items[k];
+            st.grab = .{ .card = k, .dx = at.x - @as(f32, @floatFromInt(card.x)), .dy = at.y - @as(f32, @floatFromInt(card.y)) };
+        }
+        s.view().was_down = down;
+        return true;
+    }
+    return false;
+}
+
+// -- the keys that mean the canvas when it has the focus ---------------------------
+
+/// The canvas and its pane, when the canvas has the focus.
+const Focused = struct { canvas: *Canvas, rect: Bounds };
+
+fn focused(s: *Session) ?Focused {
+    const index = s.layout().canvasFocused() orelse return null;
+    const rect = s.layout().nodes.items[s.layout().focus].rect;
+    return .{ .canvas = s.buffer(index).canvasOf(s.gpa), .rect = rect };
+}
+
+/// A scroll in pixels, which on the canvas is a pan.
+pub fn scroll(s: *Session, pixels: f32) bool {
+    const f = focused(s) orelse return false;
+    f.canvas.pan(0, -pixels);
+    return true;
+}
+
+pub fn scrollScreens(s: *Session, screens: f32) bool {
+    const f = focused(s) orelse return false;
+    return scroll(s, screens * (f.rect.max_y - f.rect.min_y) * 0.9);
+}
+
+/// A zoom, about the middle of the pane.
+pub fn zoomBy(s: *Session, factor: f32) bool {
+    const f = focused(s) orelse return false;
+    f.canvas.zoomAt(f.rect, factor, .{ .x = (f.rect.min_x + f.rect.max_x) / 2, .y = (f.rect.min_y + f.rect.max_y) / 2 });
+    return true;
+}
+
+/// `0`: every card in view.
+pub fn fitAll(s: *Session) bool {
+    const f = focused(s) orelse return false;
+    f.canvas.fit(f.rect);
+    return true;
+}
+
+/// Whether the canvas has the focus, for the keys that must then leave the
+/// document alone.
+pub fn hasFocus(s: *Session) bool {
+    return s.layout().canvasFocused() != null;
+}
+
+// -- showing it -------------------------------------------------------------------
+
+/// `gc`: the canvas beside the page. Shown and not focused, it takes the
+/// focus; focused, it goes away. So the key is "go to the canvas" and a
+/// second press is "come back".
+pub fn toggle(s: *Session) void {
+    const l = s.layout();
+    if (l.canvasFocused() != null) {
+        l.closeCanvas(s.gpa);
+        return;
+    }
+    if (l.focusCanvas()) return;
+    show(s, false);
+}
+
+/// The canvas on the left or the right of the window.
+pub fn show(s: *Session, left: bool) void {
+    const opened = s.layout().openCanvas(s.gpa, s.view().buffer, left) catch false;
+    if (!opened) s.say("no room for the canvas", .{});
+}
+
+/// `:canvas [left|right|off|only]`. Returns false for a word it does not
+/// know.
+pub fn command(s: *Session, args: []const u8) bool {
+    if (args.len == 0) {
+        toggle(s);
+    } else if (std.mem.eql(u8, args, "left")) {
+        show(s, true);
+    } else if (std.mem.eql(u8, args, "right")) {
+        show(s, false);
+    } else if (std.mem.eql(u8, args, "off")) {
+        s.layout().closeCanvas(s.gpa);
+    } else if (std.mem.eql(u8, args, "only")) {
+        if (s.layout().canvasLeaf() == null) show(s, false);
+        if (s.layout().canvasLeaf() != null) {
+            _ = s.layout().focusCanvas();
+            s.layout().only(s.gpa);
+        }
+    } else {
+        s.say(":canvas takes left, right, off or only", .{});
+        return false;
+    }
+    return true;
+}
+
+// -- tests --------------------------------------------------------------------
+
+const testing = std.testing;
+const fixtures = @import("fixtures.zig");
+const closeSession = fixtures.closeSession;
+const fakePages = fixtures.fakePages;
+const sessionOf = fixtures.sessionOf;
+
+/// An anchor on page `page` with a comment on it.
+fn commented(s: *Session, page: u32, text: []const u8) !u64 {
+    const b = s.buffer(0);
+    const anchor = b.marks.newName();
+    _ = try b.marks.add(s.gpa, .{ .page = page, .box = .fromRect(10, 10, 100, 24), .anchor = anchor }, false);
+    _ = try b.marks.addComment(s.gpa, .{ .anchor = anchor, .text = text }, false);
+    return anchor;
+}
+
+test "every comment gets a card, beside the last from its page, and none twice" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+
+    _ = try commented(&s, 0, "first");
+    _ = try commented(&s, 0, "second");
+    _ = try commented(&s, 2, "other page");
+    const c = sync(&s, s.buffer(0), 0);
+    try testing.expectEqual(@as(usize, 3), c.cards.items.len);
+    try testing.expectEqual(c.cards.items[0].y, c.cards.items[1].y);
+    try testing.expect(c.cards.items[1].x > c.cards.items[0].x);
+    // Each card is the comment it was made for.
+    for (s.canvas.comment_of.items) |ci| try testing.expect(ci != null);
+
+    // Nothing changed: nothing is made, and a later comment adds one card.
+    _ = sync(&s, s.buffer(0), 0);
+    try testing.expectEqual(@as(usize, 3), c.cards.items.len);
+    _ = try commented(&s, 1, "late");
+    _ = sync(&s, s.buffer(0), 0);
+    try testing.expectEqual(@as(usize, 4), c.cards.items.len);
+}
+
+test "a card whose comment is gone stays, as a stub, and the others keep their comments" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+
+    _ = try commented(&s, 0, "kept");
+    const gone = try commented(&s, 0, "to be gone");
+    const c = sync(&s, s.buffer(0), 0);
+    const at = c.cards.items[1];
+    _ = try s.buffer(0).marks.removeAnchor(gpa, gone);
+    _ = sync(&s, s.buffer(0), 0);
+    try testing.expectEqual(@as(usize, 2), c.cards.items.len);
+    try testing.expectEqual(at.x, c.cards.items[1].x);
+    try testing.expect(s.canvas.comment_of.items[0] != null);
+    try testing.expect(s.canvas.comment_of.items[1] == null);
+}
+
+test "the canvas shows beside the page, and a click on a card never moves the page" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 0, "a thought");
+
+    s.view().scroll = 321;
+    try testing.expect(s.apply(.none) == false);
+    toggle(&s);
+    try testing.expect(hasFocus(&s));
+    const node = s.layout().canvasLeaf().?;
+    const rect = s.layout().nodes.items[node].rect;
+    const c = sync(&s, s.buffer(0), 0);
+    const where = c.camera.toScreen(rect, c.cards.items[0].centre());
+
+    // Press on the card, drag it, let go.
+    var in: lyngvi.Input = .{};
+    in.mouse = where;
+    in.buttons.left = true;
+    try testing.expect(pointer(&s, in, true));
+    try testing.expectEqual(@as(?u32, 0), c.selected);
+    const before = c.cards.items[0].x;
+    in.mouse = .{ .x = where.x + 40, .y = where.y + 10 };
+    try testing.expect(pointer(&s, in, true));
+    try testing.expectEqual(before + 40, c.cards.items[0].x);
+    in.buttons.left = false;
+    try testing.expect(pointer(&s, in, false));
+    try testing.expect(s.canvas.grab == null);
+    // The page stayed where it was.
+    try testing.expectEqual(@as(f32, 321), s.view().scroll);
+
+    // A press on nothing selects nothing.
+    in.mouse = .{ .x = rect.min_x + 5, .y = rect.max_y - 5 };
+    in.buttons.left = true;
+    try testing.expect(pointer(&s, in, true));
+    try testing.expectEqual(@as(?u32, null), c.selected);
+}
+
+test "the middle button pans, and the scroll and zoom keys go to the camera while it has the focus" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    try testing.expect(!scroll(&s, 50));
+    toggle(&s);
+    const node = s.layout().canvasLeaf().?;
+    const rect = s.layout().nodes.items[node].rect;
+    const c = s.buffer(0).canvasOf(gpa);
+
+    var in: lyngvi.Input = .{};
+    in.mouse = .{ .x = (rect.min_x + rect.max_x) / 2, .y = 300 };
+    in.buttons.middle = true;
+    try testing.expect(pointer(&s, in, false));
+    in.mouse.x -= 30;
+    in.mouse.y += 20;
+    try testing.expect(pointer(&s, in, false));
+    try testing.expectApproxEqAbs(@as(f32, 30), c.camera.x, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, -20), c.camera.y, 1e-3);
+    in.buttons.middle = false;
+    try testing.expect(pointer(&s, in, false));
+    try testing.expect(s.canvas.panning == null);
+
+    const y = c.camera.y;
+    try testing.expect(scroll(&s, 100));
+    try testing.expectEqual(y + 100, c.camera.y);
+    try testing.expect(zoomBy(&s, 2));
+    try testing.expectEqual(@as(f32, 2), c.camera.zoom);
+    try testing.expect(fitAll(&s));
+    try testing.expectEqual(@as(f32, 1), c.camera.zoom);
+
+    // Back on the page, none of it is the canvas's.
+    toggle(&s);
+    try testing.expect(!hasFocus(&s));
+    try testing.expect(!scroll(&s, 50));
+}
+
+test ":canvas takes its words, and refuses the rest" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    try testing.expect(command(&s, "left"));
+    try testing.expectEqual(@as(f32, 0), s.layout().nodes.items[s.layout().canvasLeaf().?].rect.min_x);
+    try testing.expect(command(&s, "right"));
+    try testing.expect(s.layout().nodes.items[s.layout().canvasLeaf().?].rect.min_x > 0);
+    try testing.expect(command(&s, "only"));
+    try testing.expectEqual(s.layout().root, s.layout().canvasLeaf().?);
+    try testing.expect(command(&s, "off"));
+    try testing.expectEqual(@as(?u32, null), s.layout().canvasLeaf());
+    try testing.expect(!command(&s, "sideways"));
+}

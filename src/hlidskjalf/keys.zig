@@ -141,6 +141,11 @@ pub const Command = union(enum) {
     /// `<C-w>T`: move the focused window into a tabpage of its own.
     window_to_tab,
 
+    // -- the canvas
+    /// `gc`: the canvas beside the page. Not shown, it opens and takes the
+    /// focus; shown, it takes the focus; focused, it closes.
+    toggle_canvas,
+
     // -- a comparison
     /// `gd` and `gD`: the next or previous way of showing two documents --
     /// side by side, laid over each other, the first alone, the second
@@ -901,6 +906,7 @@ fn tabKey(c: u21) ?Command {
     return switch (c) {
         't' => .{ .go_tab = 1 },
         'T' => .{ .go_tab = -1 },
+        'c' => .toggle_canvas,
         'd' => .{ .diff_view = 1 },
         'D' => .{ .diff_view = -1 },
         else => null,
