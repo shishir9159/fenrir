@@ -145,6 +145,16 @@ pub const Command = union(enum) {
     /// `gc`: the canvas beside the page. Not shown, it opens and takes the
     /// focus; shown, it takes the focus; focused, it closes.
     toggle_canvas,
+    /// `hjkl` with the canvas focused: the nearest card that way.
+    canvas_select: Layout.Side,
+    /// `HJKL`: the selected card, moved.
+    canvas_move: Layout.Side,
+    /// Enter: write the selected card's comment.
+    canvas_edit,
+    /// `o`: the page, at the selected card's anchor.
+    canvas_anchor,
+    /// `x`: the selected card off the canvas. The comment stays in the PDF.
+    canvas_off,
 
     // -- a comparison
     /// `gd` and `gD`: the next or previous way of showing two documents --
@@ -318,6 +328,12 @@ pub const State = struct {
     pending: Prefix = .none,
     /// Seconds the prefix has been waiting.
     waited: f32 = 0,
+    /// The canvas pane has the focus, and `hjkl` and the keys beside them are
+    /// its cards' rather than the page's caret. Set by the reader before
+    /// every frame's keys: it is about the windows, which the keymap does not
+    /// know, and a flag the keymap is told is the way it can stay ignorant of
+    /// them.
+    canvas: bool = false,
 };
 
 /// At most this many commands come out of one frame. A frame that saw more
@@ -458,7 +474,10 @@ pub fn commandWith(state: *State, in: Input, plugins: ?Lookup) Result {
                 out.push(.enter_note);
             }
         },
-        .normal => if (in.modifiers.ctrl) {
+        .normal => if (state.canvas) {
+            canvasArrows(in, &out);
+            if (in.pressedOnce(.enter)) out.push(.canvas_edit);
+        } else if (in.modifiers.ctrl) {
             // A point at a time, and with repeat: lining up two revisions
             // is a held key watched until the colour goes.
             if (in.repeated(.right)) out.push(.{ .nudge = .{ 1, 0 } });
@@ -619,6 +638,7 @@ pub fn enter(state: *State, mode: Mode) Command {
 }
 
 fn normalKey(state: *State, c: u21, out: *Result) void {
+    if (state.canvas and canvasKey(c, out)) return;
     if (motion(c)) |step| return out.push(.{ .move_cursor = step });
     const cmd: Command = switch (c) {
         'q' => .quit,
@@ -664,6 +684,47 @@ fn normalKey(state: *State, c: u21, out: *Result) void {
         else => return,
     };
     out.push(cmd);
+}
+
+/// A key with the canvas focused. True when it was the canvas's, which
+/// includes the keys it deliberately does nothing with.
+///
+/// `hjkl` select the nearest card that way and `HJKL` move it, as Vim's
+/// `hjkl` mean "that way" everywhere. `o` and `x` are the page's and the
+/// canvas's own: the anchor, and off. What is not here goes on being what it
+/// was -- `:`, `g`, `]`, `+`, `-`, `0`, `/` -- so the canvas is not a place
+/// with a keyboard of its own to learn.
+///
+/// **The mode keys do nothing here.** `v`, `i`, `d`, `m` would begin a
+/// selection, edit mode, the pen or a highlight on a page that is beside
+/// the canvas and not the pane in hand, and the reader would find the page
+/// changing under keys pressed in the canvas. Do not let them through
+/// "to be helpful".
+fn canvasKey(c: u21, out: *Result) bool {
+    const cmd: Command = switch (c) {
+        'h' => .{ .canvas_select = .left },
+        'j' => .{ .canvas_select = .down },
+        'k' => .{ .canvas_select = .up },
+        'l' => .{ .canvas_select = .right },
+        'H' => .{ .canvas_move = .left },
+        'J' => .{ .canvas_move = .down },
+        'K' => .{ .canvas_move = .up },
+        'L' => .{ .canvas_move = .right },
+        'o' => .canvas_anchor,
+        'x' => .canvas_off,
+        'v', 'V', 'i', 'd', 'm', 'M', 'n', 'N', 'p', ' ', 'u' => return true,
+        else => return false,
+    };
+    out.push(cmd);
+    return true;
+}
+
+/// The arrow keys, in the canvas: the same as `hjkl`.
+fn canvasArrows(in: Input, out: *Result) void {
+    if (in.repeated(.down)) out.push(.{ .canvas_select = .down });
+    if (in.repeated(.up)) out.push(.{ .canvas_select = .up });
+    if (in.repeated(.right)) out.push(.{ .canvas_select = .right });
+    if (in.repeated(.left)) out.push(.{ .canvas_select = .left });
 }
 
 /// How far `<C-d>` and `<C-u>` move, in window heights.
@@ -1490,4 +1551,66 @@ test "draw mode binds no motions, because the hand that is drawing is not on the
         try testing.expectEqual(@as(usize, 0), out.items().len);
         try testing.expectEqual(Mode.draw, state.mode);
     }
+}
+
+test "with the canvas focused, hjkl select cards and HJKL move them" {
+    var state: State = .{ .canvas = true };
+    const picks = [_]struct { key: []const u8, side: Layout.Side }{
+        .{ .key = "h", .side = .left },
+        .{ .key = "j", .side = .down },
+        .{ .key = "k", .side = .up },
+        .{ .key = "l", .side = .right },
+    };
+    for (picks) |p| {
+        const out = command(&state, typing(p.key));
+        try testing.expectEqual(@as(usize, 1), out.items().len);
+        try testing.expectEqual(p.side, out.items()[0].canvas_select);
+    }
+    const moves = [_]struct { key: []const u8, side: Layout.Side }{
+        .{ .key = "H", .side = .left },
+        .{ .key = "J", .side = .down },
+        .{ .key = "K", .side = .up },
+        .{ .key = "L", .side = .right },
+    };
+    for (moves) |p| {
+        const out = command(&state, typing(p.key));
+        try testing.expectEqual(@as(usize, 1), out.items().len);
+        try testing.expectEqual(p.side, out.items()[0].canvas_move);
+    }
+    try testing.expectEqual(Command.canvas_anchor, command(&state, typing("o")).items()[0]);
+    try testing.expectEqual(Command.canvas_off, command(&state, typing("x")).items()[0]);
+
+    // Enter edits, and the arrows are hjkl.
+    try testing.expectEqual(Command.canvas_edit, command(&state, frame(&.{keyDown(.enter)})).items()[0]);
+    try testing.expectEqual(Layout.Side.right, command(&state, frame(&.{keyDown(.right)})).items()[0].canvas_select);
+}
+
+test "with the canvas focused, the keys that change the page's mode do nothing" {
+    // Guarded: pressing `v` or `i` in the canvas began a selection and edit
+    // mode on the page beside it, and the page changed under keys pressed
+    // in another pane. The canvas keeps its own and swallows the rest.
+    var state: State = .{ .canvas = true };
+    for ([_][]const u8{ "v", "V", "i", "d", "m", "M", "n", "N", "p", " ", "u" }) |k| {
+        const out = command(&state, typing(k));
+        try testing.expectEqual(@as(usize, 0), out.items().len);
+        try testing.expectEqual(Mode.normal, state.mode);
+    }
+}
+
+test "with the canvas focused, the keys that are not about cards are what they were" {
+    var state: State = .{ .canvas = true };
+    try testing.expectEqual(@as(f32, 1.25), command(&state, typing("+")).items()[0].zoom_by);
+    try testing.expectEqual(Command.enter_command, command(&state, typing(":")).items()[0]);
+    try testing.expectEqual(Mode.command, state.mode);
+    state.mode = .normal;
+    _ = command(&state, typing("g"));
+    try testing.expectEqual(Command.toggle_canvas, command(&state, typing("c")).items()[0]);
+
+    // And the same keys with the page focused are its caret's.
+    var page: State = .{};
+    try testing.expectEqual(View.Step.down, command(&page, typing("j")).items()[0].move_cursor);
+    try testing.expectEqual(Mode.visual, blk: {
+        _ = command(&page, typing("v"));
+        break :blk page.mode;
+    });
 }

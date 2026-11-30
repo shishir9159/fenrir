@@ -1177,6 +1177,9 @@ pub fn handle(s: *Session, in: lyngvi.Input) bool {
     }
     s.pointer(in);
 
+    // Which pane the keys are for, told to a keymap that knows no windows.
+    if (caps.splits and caps.marks) s.keymap.canvas = canvas_mod.hasFocus(s);
+
     const bindings = if (s.plugins) |rt| rt.lookup() else null;
     const result = keys.commandWith(&s.keymap, in, bindings);
     if (result.items().len != 0) {
@@ -1244,6 +1247,11 @@ pub fn apply(s: *Session, cmd: keys.Command) bool {
         .go_tab => |delta| if (caps.splits) windows.goTab(s, delta),
         .window_to_tab => if (caps.splits) windows.windowToTab(s),
         .toggle_canvas => if (caps.splits and caps.marks) canvas_mod.toggle(s),
+        .canvas_select => |side| if (caps.splits and caps.marks) canvas_mod.select(s, side),
+        .canvas_move => |side| if (caps.splits and caps.marks) canvas_mod.moveCard(s, side),
+        .canvas_edit => if (caps.splits and caps.marks) canvas_mod.edit(s),
+        .canvas_anchor => if (caps.splits and caps.marks) canvas_mod.gotoAnchor(s),
+        .canvas_off => if (caps.splits and caps.marks) canvas_mod.takeOff(s),
 
         .diff_view => |delta| if (caps.compare) compare.turnComparison(s, delta),
         .nudge => |by| if (caps.compare) compare.nudge(s, by),
@@ -1263,9 +1271,15 @@ pub fn apply(s: *Session, cmd: keys.Command) bool {
         .scroll_screens => |n| if (!(caps.splits and caps.marks and canvas_mod.scrollScreens(s, n))) {
             v.scroll += n * v.height() * 0.9;
         },
-        .scroll_with_cursor => |by| cursor.scrollWithCursor(s, by),
-        .to_start => v.scroll = 0,
-        .to_end => v.scroll = v.maxScroll(),
+        .scroll_with_cursor => |by| if (!(caps.splits and caps.marks and canvas_mod.scrollFraction(s, by))) {
+            cursor.scrollWithCursor(s, by);
+        },
+        .to_start => if (!(caps.splits and caps.marks and canvas_mod.hasFocus(s))) {
+            v.scroll = 0;
+        },
+        .to_end => if (!(caps.splits and caps.marks and canvas_mod.hasFocus(s))) {
+            v.scroll = v.maxScroll();
+        },
         .next_page => v.scrollToPage(@min(v.currentPage() + 1, v.pages.len - 1)),
         .previous_page => v.scrollToPage(v.currentPage() -| 1),
 

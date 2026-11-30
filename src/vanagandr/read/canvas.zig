@@ -330,6 +330,7 @@ pub fn pointer(s: *Session, in: lyngvi.Input, down: bool) bool {
         return true;
     }
     if (down and !st.was_down) {
+        calm(s);
         _ = s.layout().focusAt(in.mouse);
         s.drag = null;
         const hit = c.hit(rect, in.mouse);
@@ -388,6 +389,81 @@ pub fn hasFocus(s: *Session) bool {
     return s.layout().canvasFocused() != null;
 }
 
+/// `hjkl`: the selection goes to the nearest card that way.
+pub fn select(s: *Session, side: Canvas.Side) void {
+    const f = focused(s) orelse return;
+    _ = f.canvas.selectToward(f.rect, side);
+}
+
+/// `HJKL`: the selected card, moved. Nothing selected, nothing moves, and
+/// the status line says so rather than leaving a key pressed for nothing.
+pub fn moveCard(s: *Session, side: Canvas.Side) void {
+    const f = focused(s) orelse return;
+    if (!f.canvas.nudgeSelected(f.rect, side)) s.say("no card selected -- hjkl select one", .{});
+}
+
+/// The card selected, and the comment it is, or null with the reason said.
+fn selectedComment(s: *Session) ?struct { index: u32, card: u32, comment: u32 } {
+    const index = s.layout().canvasFocused() orelse return null;
+    const b = s.buffer(index);
+    const c = sync(s, b, index);
+    const card = c.selected orelse {
+        s.say("no card selected -- hjkl select one", .{});
+        return null;
+    };
+    const ci = if (card < s.canvas.comment_of.items.len) s.canvas.comment_of.items[card] else null;
+    return .{ .index = index, .card = card, .comment = ci orelse {
+        s.say("that comment is not in this document -- the card is a stub", .{});
+        return null;
+    } };
+}
+
+/// Enter: the comment on the selected card, written. The note bar, as `a`
+/// uses on a highlight in hand; the multi-line field replaces it.
+pub fn edit(s: *Session) void {
+    const got = selectedComment(s) orelse return;
+    const comment = s.buffer(got.index).marks.comments.items[got.comment];
+    s.note.clearRetainingCapacity();
+    s.note.appendSlice(s.gpa, comment.text) catch return;
+    s.typing = .{ .comment = comment.key };
+    s.keymap.mode = .note;
+}
+
+/// `o`: the page, at the selected card's anchor. The canvas keeps the
+/// focus, so the next `hjkl` and `o` read on down the cards without a
+/// key to get back; and it is the one way the card scrolls the page.
+pub fn gotoAnchor(s: *Session) void {
+    const got = selectedComment(s) orelse return;
+    const b = s.buffer(got.index);
+    const anchor = b.marks.comments.items[got.comment].anchor;
+    const line = b.marks.firstLine(s.gpa, anchor) orelse return;
+    const mark = b.marks.items()[line];
+    const v = s.view();
+    if (mark.page >= v.pages.len) return;
+    v.scrollToBox(mark.page, mark.box);
+    s.dirty_title = true;
+}
+
+/// `x`: the selected card off the canvas. **Not a deletion**: the comment
+/// is in the PDF still, and a card is a place to see it. Deleting the
+/// comment is edit mode's; the status line says which this was, because
+/// the key looks like the other.
+pub fn takeOff(s: *Session) void {
+    const f = focused(s) orelse return;
+    const i = f.canvas.selected orelse {
+        s.say("no card selected -- hjkl select one", .{});
+        return;
+    };
+    f.canvas.setOff(i, true);
+    s.say("took the card off the canvas -- the comment is still in the PDF (:canvas restore)", .{});
+}
+
+/// A fraction of the pane, scrolled: `<C-d>` and `<C-u>`.
+pub fn scrollFraction(s: *Session, by: f32) bool {
+    const f = focused(s) orelse return false;
+    return scroll(s, by * (f.rect.max_y - f.rect.min_y));
+}
+
 // -- showing it -------------------------------------------------------------------
 
 /// `gc`: the canvas beside the page. Shown and not focused, it takes the
@@ -399,8 +475,18 @@ pub fn toggle(s: *Session) void {
         l.closeCanvas(s.gpa);
         return;
     }
+    calm(s);
     if (l.focusCanvas()) return;
     show(s, false);
+}
+
+/// A selection, edit mode or the pen are the page's, and the pane they were
+/// begun in is the one being left: the canvas takes the focus in normal
+/// mode, as a window moved to does.
+fn calm(s: *Session) void {
+    if (s.keymap.mode == .normal) return;
+    s.keymap.mode = .normal;
+    _ = s.apply(.leave_mode);
 }
 
 /// The canvas on the left or the right of the window.
@@ -409,8 +495,8 @@ pub fn show(s: *Session, left: bool) void {
     if (!opened) s.say("no room for the canvas", .{});
 }
 
-/// `:canvas [left|right|off|only]`. Returns false for a word it does not
-/// know.
+/// `:canvas [left|right|off|only|restore]`. Returns false for a word it does
+/// not know.
 pub fn command(s: *Session, args: []const u8) bool {
     if (args.len == 0) {
         toggle(s);
@@ -420,6 +506,9 @@ pub fn command(s: *Session, args: []const u8) bool {
         show(s, false);
     } else if (std.mem.eql(u8, args, "off")) {
         s.layout().closeCanvas(s.gpa);
+    } else if (std.mem.eql(u8, args, "restore")) {
+        const n = s.buffer(s.view().buffer).canvasOf(s.gpa).restore();
+        if (n == 0) s.say("no card was taken off", .{}) else s.say("{d} cards back on the canvas", .{n});
     } else if (std.mem.eql(u8, args, "only")) {
         if (s.layout().canvasLeaf() == null) show(s, false);
         if (s.layout().canvasLeaf() != null) {
@@ -427,7 +516,7 @@ pub fn command(s: *Session, args: []const u8) bool {
             s.layout().only(s.gpa);
         }
     } else {
-        s.say(":canvas takes left, right, off or only", .{});
+        s.say(":canvas takes left, right, off, only or restore", .{});
         return false;
     }
     return true;
@@ -583,4 +672,117 @@ test ":canvas takes its words, and refuses the rest" {
     try testing.expect(command(&s, "off"));
     try testing.expectEqual(@as(?u32, null), s.layout().canvasLeaf());
     try testing.expect(!command(&s, "sideways"));
+}
+
+fn cardsOf(s: *Session) *Canvas {
+    return s.buffer(0).canvasOf(s.gpa);
+}
+
+test "hjkl walk the cards, HJKL move one, x takes it off and :canvas restore brings it back" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 0, "one");
+    _ = try commented(&s, 0, "two");
+    _ = try commented(&s, 0, "three");
+    toggle(&s);
+    _ = sync(&s, s.buffer(0), 0);
+    const c = cardsOf(&s);
+
+    // Keys, through the keymap and the commands they make.
+    s.keymap.canvas = hasFocus(&s);
+    try testing.expect(s.keymap.canvas);
+    for (keys_of("l")) |cmd| _ = s.apply(cmd);
+    try testing.expect(c.selected != null);
+    const first = c.selected.?;
+    for (keys_of("l")) |cmd| _ = s.apply(cmd);
+    try testing.expect(c.selected.? != first);
+    // Cards are in a row, so "down" from the middle one goes nowhere.
+    const here = c.selected.?;
+    for (keys_of("j")) |cmd| _ = s.apply(cmd);
+    try testing.expectEqual(here, c.selected.?);
+
+    const x = c.cards.items[here].x;
+    for (keys_of("L")) |cmd| _ = s.apply(cmd);
+    try testing.expect(c.cards.items[here].x > x);
+    for (keys_of("H")) |cmd| _ = s.apply(cmd);
+    try testing.expectEqual(x, c.cards.items[here].x);
+
+    // x: off, and said to be only that.
+    for (keys_of("x")) |cmd| _ = s.apply(cmd);
+    try testing.expect(c.cards.items[here].off);
+    try testing.expectEqual(@as(?u32, null), c.selected);
+    try testing.expect(std.mem.indexOf(u8, s.status, "still in the PDF") != null);
+    try testing.expect(command(&s, "restore"));
+    try testing.expect(!c.cards.items[here].off);
+}
+
+/// What the keymap makes of typing `text` with the canvas focused.
+fn keys_of(text: []const u8) []const hlidskjalf.keys.Command {
+    const Held = struct {
+        var out: hlidskjalf.keys.Result = .{};
+        var state: hlidskjalf.keys.State = .{ .canvas = true };
+        var events: [1]fenrir.thviti.Event = undefined;
+    };
+    Held.events[0] = .{ .text = text };
+    Held.out = hlidskjalf.keys.command(&Held.state, .{ .events = &Held.events });
+    return Held.out.items();
+}
+
+test "enter writes the card's comment, o takes the page to its anchor and leaves the canvas focused" {
+    const gpa = testing.allocator;
+    var buf: [12]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 10), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 0, "on the first page");
+    _ = try commented(&s, 6, "on the seventh");
+    toggle(&s);
+    const b = s.buffer(0);
+    const c = sync(&s, b, 0);
+    c.select(1);
+
+    _ = s.apply(.canvas_anchor);
+    try testing.expect(hasFocus(&s));
+    // The page went to the seventh, and nothing else moved it.
+    try testing.expectEqual(@as(u32, 6), s.view().currentPage());
+
+    _ = s.apply(.canvas_edit);
+    try testing.expectEqual(hlidskjalf.keys.Mode.note, s.keymap.mode);
+    try testing.expectEqualStrings("on the seventh", s.note.items);
+    try testing.expect(s.typing != null and s.typing.? == .comment);
+
+    // No card selected: said, and nothing happens.
+    s.keymap.mode = .normal;
+    s.typing = null;
+    c.select(null);
+    _ = s.apply(.canvas_edit);
+    try testing.expectEqual(hlidskjalf.keys.Mode.normal, s.keymap.mode);
+    try testing.expect(std.mem.indexOf(u8, s.status, "no card selected") != null);
+}
+
+test "a card with no comment is a stub, and says so when asked to edit or go to" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    toggle(&s);
+    const c = cardsOf(&s);
+    _ = try c.put(.{ .page = 0, .name = .{ .fenrir = 99 } });
+    _ = sync(&s, s.buffer(0), 0);
+    c.select(0);
+    _ = s.apply(.canvas_edit);
+    try testing.expect(std.mem.indexOf(u8, s.status, "stub") != null);
+    try testing.expectEqual(hlidskjalf.keys.Mode.normal, s.keymap.mode);
+}
+
+test "the canvas takes the focus in normal mode, whatever the page was in" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    s.keymap.mode = .visual;
+    toggle(&s);
+    try testing.expect(hasFocus(&s));
+    try testing.expectEqual(hlidskjalf.keys.Mode.normal, s.keymap.mode);
 }

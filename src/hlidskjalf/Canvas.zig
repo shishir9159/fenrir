@@ -34,10 +34,14 @@ const Allocator = std.mem.Allocator;
 
 const gelgja = @import("../gelgja.zig");
 const pagedata = @import("pagedata.zig");
+const Layout = @import("Layout.zig");
 
 const Bounds = gelgja.Bounds;
 const Point = gelgja.Point;
 const Name = pagedata.Name;
+/// Which way, spelled as the windows spell it: `hjkl` mean the same thing in
+/// the canvas as between windows.
+pub const Side = Layout.Side;
 
 const Canvas = @This();
 
@@ -322,6 +326,133 @@ pub fn select(c: *Canvas, i: ?u32) void {
         if (k >= c.cards.items.len or c.cards.items[k].off) return;
     }
     c.selected = i;
+}
+
+// -- by keyboard --------------------------------------------------------------
+
+/// The card nearest `from` in a direction, or null when there is none that
+/// way.
+///
+/// By the cards' middles, and not their edges: a wide card's edge is far
+/// nearer than its middle and would win against a card that is plainly
+/// where the reader means. A card counts only if its middle is past `from`'s
+/// in that direction; of those, the nearest in that direction, with the
+/// distance off to one side counted double so that the card straight along
+/// beats one that is nearer but off to the side. Ties go to the earlier
+/// card, which is the one made first.
+pub fn toward(c: *const Canvas, from: u32, side: Side) ?u32 {
+    const p = c.cards.items[from].centre();
+    var best: ?u32 = null;
+    var best_score: f32 = 0;
+    for (c.cards.items, 0..) |card, i| {
+        if (card.off or i == from) continue;
+        const q = card.centre();
+        const dx = q.x - p.x;
+        const dy = q.y - p.y;
+        const along: f32, const across: f32 = switch (side) {
+            .right => .{ dx, @abs(dy) },
+            .left => .{ -dx, @abs(dy) },
+            .down => .{ dy, @abs(dx) },
+            .up => .{ -dy, @abs(dx) },
+        };
+        if (along <= 0) continue;
+        const score = along + 2 * across;
+        if (best == null or score < best_score) {
+            best = @intCast(i);
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+/// The card whose middle is nearest a canvas point, which is what the first
+/// `hjkl` takes when nothing is selected: the one nearest the middle of
+/// what is on screen.
+pub fn nearest(c: *const Canvas, p: Point) ?u32 {
+    var best: ?u32 = null;
+    var best_d: f32 = 0;
+    for (c.cards.items, 0..) |card, i| {
+        if (card.off) continue;
+        const q = card.centre();
+        const d = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y);
+        if (best == null or d < best_d) {
+            best = @intCast(i);
+            best_d = d;
+        }
+    }
+    return best;
+}
+
+/// `hjkl`: the selection goes to the nearest card that way. With nothing
+/// selected it takes the card nearest the middle of the pane, whichever key
+/// it was, since there is no "that way" from nowhere. The pane's camera
+/// follows it (`reveal`). True when the selection changed.
+pub fn selectToward(c: *Canvas, view: Bounds, side: Side) bool {
+    const was = c.selected;
+    if (c.selected) |from| {
+        if (c.toward(from, side)) |to| c.selected = to;
+    } else {
+        c.selected = c.nearest(.{ .x = c.camera.x, .y = c.camera.y });
+    }
+    if (c.selected) |i| c.reveal(view, i);
+    return c.selected != was;
+}
+
+/// How far `HJKL` moves a card: about a dozen pixels of the screen at any
+/// zoom, in whole points, as positions are. A fixed number of points would
+/// be a crawl zoomed out and a lurch zoomed in.
+pub fn step(zoom: f32) i32 {
+    return @max(1, snap(12 / zoom));
+}
+
+/// `HJKL`: the selected card moves one `step` that way, and stays in view.
+pub fn nudgeSelected(c: *Canvas, view: Bounds, side: Side) bool {
+    const i = c.selected orelse return false;
+    const by = step(c.camera.zoom);
+    switch (side) {
+        .left => c.moveBy(i, -by, 0),
+        .right => c.moveBy(i, by, 0),
+        .up => c.moveBy(i, 0, -by),
+        .down => c.moveBy(i, 0, by),
+    }
+    c.reveal(view, i);
+    return true;
+}
+
+/// Moves the camera, and no further than it has to, until card `i` is in
+/// view with a margin round it; or onto its middle when it is bigger than
+/// the view. A selection that has run off the screen is one nobody can
+/// see move.
+pub fn reveal(c: *Canvas, view: Bounds, i: u32) void {
+    const seen = c.camera.seen(view);
+    const b = c.cards.items[i].box();
+    const margin = 16 / c.camera.zoom;
+    if (b.max_x - b.min_x + 2 * margin > seen.max_x - seen.min_x) {
+        c.camera.x = (b.min_x + b.max_x) / 2;
+    } else if (b.min_x < seen.min_x + margin) {
+        c.camera.x -= seen.min_x + margin - b.min_x;
+    } else if (b.max_x > seen.max_x - margin) {
+        c.camera.x += b.max_x - (seen.max_x - margin);
+    }
+    if (b.max_y - b.min_y + 2 * margin > seen.max_y - seen.min_y) {
+        c.camera.y = (b.min_y + b.max_y) / 2;
+    } else if (b.min_y < seen.min_y + margin) {
+        c.camera.y -= seen.min_y + margin - b.min_y;
+    } else if (b.max_y > seen.max_y - margin) {
+        c.camera.y += b.max_y - (seen.max_y - margin);
+    }
+}
+
+/// Puts back every card that was taken off, where it was.
+pub fn restore(c: *Canvas) usize {
+    var n: usize = 0;
+    for (c.cards.items) |*card| {
+        if (!card.off) continue;
+        card.off = false;
+        n += 1;
+    }
+    if (n != 0) c.revision +%= 1;
+    return n;
 }
 
 // -- looking ------------------------------------------------------------------
@@ -702,4 +833,115 @@ test "fit never blows one small card up past its true size, and marks the camera
     const mid = c.cards.items[0].centre();
     try testing.expectEqual(mid.x, c.camera.x);
     try testing.expectEqual(mid.y, c.camera.y);
+}
+
+/// Nine cards in three rows of three, `pitch` points apart, numbered 0..8
+/// along the rows.
+fn grid(c: *Canvas, pitch: i32) !void {
+    for (0..9) |n| {
+        const col: i32 = @intCast(n % 3);
+        const row: i32 = @intCast(n / 3);
+        _ = try c.put(.{ .page = 0, .name = nm(n + 1), .x = col * pitch, .y = row * pitch });
+    }
+}
+
+test "hjkl find the card that is plainly that way, not merely the nearest edge" {
+    var c: Canvas = .init(testing.allocator);
+    defer c.deinit();
+    try grid(&c, 300);
+    try testing.expectEqual(@as(?u32, 5), c.toward(4, .right));
+    try testing.expectEqual(@as(?u32, 3), c.toward(4, .left));
+    try testing.expectEqual(@as(?u32, 7), c.toward(4, .down));
+    try testing.expectEqual(@as(?u32, 1), c.toward(4, .up));
+    // Nothing past the ends.
+    try testing.expectEqual(@as(?u32, null), c.toward(0, .left));
+    try testing.expectEqual(@as(?u32, null), c.toward(0, .up));
+    try testing.expectEqual(@as(?u32, null), c.toward(8, .right));
+    try testing.expectEqual(@as(?u32, null), c.toward(8, .down));
+
+    // A card a little further along, straight, beats one nearer and off to
+    // the side; and one taken off the canvas is not there to be found.
+    _ = try c.put(.{ .page = 0, .name = nm(20), .x = 700, .y = 300 });
+    _ = try c.put(.{ .page = 0, .name = nm(21), .x = 560, .y = 420 });
+    try testing.expectEqual(@as(?u32, 5), c.toward(4, .right));
+    c.setOff(5, true);
+    try testing.expectEqual(@as(?u32, 9), c.toward(4, .right));
+}
+
+test "the first hjkl takes the card nearest the middle, and the next goes that way" {
+    var c: Canvas = .init(testing.allocator);
+    defer c.deinit();
+    try grid(&c, 300);
+    c.camera = .{ .x = 310, .y = 290 };
+    try testing.expect(c.selectToward(pane, .right));
+    try testing.expectEqual(@as(?u32, 4), c.selected);
+    try testing.expect(c.selectToward(pane, .right));
+    try testing.expectEqual(@as(?u32, 5), c.selected);
+    // At the end of the row it stays, and says nothing changed.
+    try testing.expect(!c.selectToward(pane, .right));
+    try testing.expectEqual(@as(?u32, 5), c.selected);
+    // And an empty canvas selects nothing.
+    var empty: Canvas = .init(testing.allocator);
+    defer empty.deinit();
+    try testing.expect(!empty.selectToward(pane, .down));
+}
+
+test "the camera follows the selection, as little as it can" {
+    var c: Canvas = .init(testing.allocator);
+    defer c.deinit();
+    try grid(&c, 1000);
+    // The view shows 800 by 600 about the origin: card 0 is in it; card 1
+    // (at x 1000) is not.
+    c.camera = .{ .x = 100, .y = 80 };
+    c.reveal(pane, 0);
+    try testing.expectEqual(@as(f32, 100), c.camera.x);
+    c.reveal(pane, 1);
+    const seen = c.camera.seen(pane);
+    const b = c.cards.items[1].box();
+    try testing.expect(b.min_x >= seen.min_x and b.max_x <= seen.max_x);
+    // Only sideways: the card was already as high as the view.
+    try testing.expectEqual(@as(f32, 80), c.camera.y);
+    // A card bigger than the view is centred, not chased.
+    c.resize(8, 2000, 2000);
+    c.reveal(pane, 8);
+    const mid = c.cards.items[8].centre();
+    try testing.expectEqual(mid.x, c.camera.x);
+    try testing.expectEqual(mid.y, c.camera.y);
+}
+
+test "HJKL move the selected card a screen-sized step in whole points" {
+    var c: Canvas = .init(testing.allocator);
+    defer c.deinit();
+    const a = try c.put(.{ .page = 0, .name = nm(1), .x = 0, .y = 0 });
+    try testing.expect(!c.nudgeSelected(pane, .right));
+    c.select(a);
+    try testing.expect(c.nudgeSelected(pane, .right));
+    try testing.expectEqual(@as(i32, 12), c.cards.items[a].x);
+    try testing.expect(c.nudgeSelected(pane, .up));
+    try testing.expectEqual(@as(i32, -12), c.cards.items[a].y);
+    // Zoomed in the step is fewer points, so it is the same on the screen;
+    // zoomed far out it is more, and never nothing.
+    c.camera.zoom = 4;
+    _ = c.nudgeSelected(pane, .left);
+    try testing.expectEqual(@as(i32, 9), c.cards.items[a].x);
+    try testing.expectEqual(@as(i32, 1), step(Camera.max_zoom * 100));
+    try testing.expectEqual(@as(i32, 120), step(Camera.min_zoom));
+}
+
+test "cards taken off come back where they were" {
+    var c: Canvas = .init(testing.allocator);
+    defer c.deinit();
+    try grid(&c, 300);
+    c.setOff(2, true);
+    c.setOff(7, true);
+    const x = c.cards.items[7].x;
+    const rev = c.revision;
+    try testing.expectEqual(@as(usize, 2), c.restore());
+    try testing.expectEqual(@as(usize, 9), c.shown());
+    try testing.expectEqual(x, c.cards.items[7].x);
+    try testing.expect(c.revision != rev);
+    // Nothing to put back is not a change.
+    const rev2 = c.revision;
+    try testing.expectEqual(@as(usize, 0), c.restore());
+    try testing.expectEqual(rev2, c.revision);
 }
