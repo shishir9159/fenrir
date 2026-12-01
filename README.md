@@ -34,23 +34,6 @@ including both rasterisers so a page can be drawn each way and subtracted.
 Each configuration installs into `zig-out/<profile>-<path>/bin/`, so two of
 them can be benchmarked against each other.
 
-Every option, how SQLite and Lua are pinned by hash, where the SPIR-V comes
-from, how to cross-compile and what to do when the build fails are in
-`build.md`.
-
-## The documents
-
-[`docs/myths.md`](docs/myths.md) is the module map: why each one is named for a
-piece of the Fenrir myth, which way the dependencies run, what each does, and
-where the files are. It, [`docs/CONTRIBUTING_GUIDE.md`](docs/CONTRIBUTING_GUIDE.md)
-and this file are the three kept in the repository.
-
-The rest are working notes kept beside the source and not committed:
-`build.md` the build and its profiles, `usage.md` the reader and the CLI,
-`plugins.md` the Lua surface, `design.md` the decisions that are load-bearing
-and the gaps that remain, `OPTIMIZING.md` the performance ledger and its
-method, `ui.md` the interface plan.
-
 ## Profiling
 
 `fenrir raster <file> --all --stats` is the standard CPU workload, and
