@@ -843,6 +843,14 @@ pub fn open(s: *Session, settings: Settings) !void {
                 search_mod.searchCount(s),
                 c.top,
             ) else null;
+            // The field over a card being written, after the bars and
+            // before the popups. It ends with the frame, like the find
+            // bar's answer, because ending it may write a comment.
+            // Named through the condition, as the canvas's fields are: a
+            // type mentioned outside it would pull the whole file into a
+            // build that has no canvas.
+            const asked_card: if (caps.splits and caps.marks) ?canvas_mod.Ended else void =
+                if (caps.splits and caps.marks) try canvas_mod.editor(s, c) else {};
             // After the bar, the rails and the panel, so it is over all
             // of them: a popup is on top by being built last, and nothing
             // here sorts.
@@ -870,6 +878,9 @@ pub fn open(s: *Session, settings: Settings) !void {
             if (want) |wanted| s.applyZoom(wanted);
             if (changed) |c2| interface.changeSetting(s, c2);
             if (asked_find) |what| search_mod.applyFind(s, what);
+            if (caps.splits and caps.marks) {
+                if (asked_card) |how| canvas_mod.endEdit(s, how);
+            }
             // After the frame is closed, because a command may open
             // another window, close this one, or leave the reader.
             if (chosen) |what| interface.runChosen(s, what);

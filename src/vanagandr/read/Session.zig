@@ -1206,6 +1206,8 @@ pub fn handle(s: *Session, in: lyngvi.Input) bool {
 /// the caller's in both files rather than living in the tree.
 pub fn interfaceHasInput(s: *const Session) bool {
     if (caps.panels and (s.settings.open or s.palette.open)) return true;
+    // A card's comment being written: the field over it has the keyboard.
+    if (caps.splits and caps.marks and s.canvas.typing) return true;
     // The search bar is the one of these that gives the keyboard *back*:
     // enter drops focus so `n` and `N` step the matches while the count
     // stays on screen. So the question is whether the field has it, not

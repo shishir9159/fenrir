@@ -33,11 +33,17 @@ const Allocator = std.mem.Allocator;
 const fenrir = @import("fenrir");
 
 const Session = @import("Session.zig");
+const chrome_mod = @import("../chrome.zig");
+const marks = @import("marks.zig");
 
 const gelgja = fenrir.gelgja;
 const hlidskjalf = fenrir.hlidskjalf;
 const lyngvi = fenrir.lyngvi;
+const thviti = fenrir.thviti;
 const tyr = fenrir.tyr;
+
+const field_mod = thviti.widgets.field;
+const Area = field_mod.Area;
 
 const Bounds = gelgja.Bounds;
 const Point = gelgja.Point;
@@ -79,6 +85,24 @@ const Laid = struct { first: u32 = 0, count: u32 = 0 };
 /// stays under the pointer however far the camera has moved since.
 const Grab = struct { card: u32, dx: f32, dy: f32 };
 
+/// The most a card's comment can be while it is edited here. A comment longer
+/// than this is not opened: the field would cut it, and keeping the cut would
+/// lose the rest.
+pub const edit_max = 4096;
+
+/// The comment a card's field is writing, by its key (which survives the marks
+/// moving about) and the card it sits on.
+const Editing = struct { key: u64, card: u32 };
+
+/// How a card's field ended: `keep` is ctrl-enter, or the keyboard leaving
+/// the field; `drop` is escape.
+pub const Ended = enum { keep, drop };
+
+/// The least the field is, on screen, however small the card has been zoomed:
+/// a field the size of a card at a tenth is a field nobody can type in.
+const edit_min_w: f32 = 220;
+const edit_min_h: f32 = 96;
+
 pub const State = struct {
     /// The cards in view, in drawing order. Cleared and refilled each frame.
     visible: std.ArrayList(u32) = .empty,
@@ -97,7 +121,25 @@ pub const State = struct {
     was_down: bool = false,
     was_middle: bool = false,
 
+    /// The card being written, and the field it is written in. `area.field`
+    /// points into `edit_buf` and is re-aimed every frame, so the struct
+    /// survives being copied -- as `find.State.field` is.
+    editing: ?Editing = null,
+    area: Area = .{ .field = .{ .bytes = &.{} } },
+    edit_buf: [edit_max]u8 = undefined,
+    /// The card's rectangle in the pane as last drawn, and the pane's: where
+    /// the field goes. Empty when the card was not drawn.
+    edit_at: Bounds = .empty,
+    pane_at: Bounds = .empty,
+    /// The field has just appeared and wants the keyboard.
+    focus_next: bool = false,
+    /// The field had the keyboard when it was last built. The question "is
+    /// this keystroke the reader's" is asked before the box tree exists, so
+    /// it is last frame's answer, as `find.State.typing` is.
+    typing: bool = false,
+
     pub fn deinit(st: *State, gpa: Allocator) void {
+        st.area.deinit(gpa);
         st.visible.deinit(gpa);
         st.glyphs.deinit(gpa);
         st.lines.deinit(gpa);
@@ -223,6 +265,8 @@ pub fn draw(s: *Session, rect: Bounds, index: u32, over: *DrawList) !void {
     if (!c.framed and c.shown() != 0) c.fit(rect);
 
     try c.visible(s.gpa, rect, &st.visible);
+    st.pane_at = rect;
+    st.edit_at = .empty;
     const ch = s.chrome;
     const px = text_size * c.camera.zoom;
     const metrics: ?Fonts.Metrics = if (ch) |k| k.fonts.metrics(k.face, px) else null;
@@ -240,6 +284,13 @@ pub fn draw(s: *Session, rect: Bounds, index: u32, over: *DrawList) !void {
             try over.border(at, .all(radius), 2, t.accent);
         } else {
             try over.border(at, .all(radius), 1, t.border);
+        }
+        // The field is built over this card, and draws its text itself.
+        if (st.editing) |e| {
+            if (e.card == i) {
+                st.edit_at = at;
+                continue;
+            }
         }
 
         const known = i < st.comment_of.items.len and st.comment_of.items[i] != null;
@@ -418,15 +469,122 @@ fn selectedComment(s: *Session) ?struct { index: u32, card: u32, comment: u32 } 
     } };
 }
 
-/// Enter: the comment on the selected card, written. The note bar, as `a`
-/// uses on a highlight in hand; the multi-line field replaces it.
+/// Enter: the comment on the selected card, written in a field over it that
+/// takes several lines. Ctrl-enter keeps what was written and escape drops it;
+/// the keyboard is the field's until then (`Session.interfaceHasInput`).
 pub fn edit(s: *Session) void {
     const got = selectedComment(s) orelse return;
     const comment = s.buffer(got.index).marks.comments.items[got.comment];
+    if (comment.text.len > edit_max) {
+        s.say("that comment is longer than a card's field holds ({d} bytes) -- edit it from the page", .{edit_max});
+        return;
+    }
+    const st = &s.canvas;
+    st.area.field.bytes = &st.edit_buf;
+    st.area.field.set(comment.text);
+    st.area.scroll = 0;
+    st.editing = .{ .key = comment.key, .card = got.card };
+    st.typing = true;
+    st.focus_next = true;
+    const f = focused(s).?;
+    f.canvas.reveal(f.rect, got.card);
+    s.say("ctrl-enter keeps the comment, escape leaves it as it was", .{});
+}
+
+/// Where the field sits: over its card, and no smaller than a field can be
+/// typed in, kept inside the pane. Falls back to the pane's middle for a
+/// card that was not drawn, so a field never has the keyboard unseen.
+fn fieldRect(st: *const State) Bounds {
+    const pane = st.pane_at;
+    var w: f32 = edit_min_w;
+    var h: f32 = edit_min_h;
+    var x: f32 = (pane.min_x + pane.max_x - w) / 2;
+    var y: f32 = (pane.min_y + pane.max_y - h) / 2;
+    if (!st.edit_at.isEmpty()) {
+        w = @max(st.edit_at.width(), edit_min_w);
+        h = @max(st.edit_at.height(), edit_min_h);
+        x = st.edit_at.min_x;
+        y = st.edit_at.min_y;
+    }
+    w = @min(w, @max(pane.width(), 1));
+    h = @min(h, @max(pane.height(), 1));
+    x = std.math.clamp(x, pane.min_x, @max(pane.max_x - w, pane.min_x));
+    y = std.math.clamp(y, pane.min_y, @max(pane.max_y - h, pane.min_y));
+    return .fromRect(x, y, x + w, y + h);
+}
+
+fn fieldKey(ui: *const thviti.UI) thviti.key.Key {
+    return thviti.key.make(ui.root.key, "card");
+}
+
+/// Builds the field over the card being written, when there is one, and says
+/// how it ended. After the bars and before the popups, which are over it.
+pub fn editor(s: *Session, c: *chrome_mod.Chrome) !?Ended {
+    const st = &s.canvas;
+    if (st.editing == null) return null;
+    // The pane went with the field in it: keep what was written rather than
+    // leave the keyboard with a box nobody can see.
+    if (s.layout().canvasLeaf() == null) return .keep;
+
+    st.area.field.bytes = &st.edit_buf;
+    const ui = &c.ui;
+    const key = fieldKey(ui);
+    if (st.focus_next) {
+        st.focus_next = false;
+        ui.setFocus(key);
+    }
+
+    const at = fieldRect(st);
+    const zoom = if (s.layout().canvasFocused()) |i| s.buffer(i).canvasOf(s.gpa).camera.zoom else 1;
+    ui.pushStyle(.{ .font = c.face, .font_size = std.math.clamp(text_size * zoom, 12, 24), .fg = c.theme.text, .bg = c.theme.panel });
+    defer ui.popStyle();
+    ui.next(.{
+        .w = .px(at.width()),
+        .h = .px(at.height()),
+        .fixed_x = at.min_x,
+        .fixed_y = at.min_y,
+        .border_color = c.theme.accent,
+        .flags = .{ .floating_x = true, .floating_y = true },
+    });
+    const r = try field_mod.textArea(ui, s.gpa, "card", &st.area, .{});
+
+    st.typing = ui.focus == key and !r.submitted and !r.cancelled;
+    if (r.cancelled) return .drop;
+    if (r.submitted) return .keep;
+    // The keyboard went somewhere else (a click, or tab): that is the
+    // comment finished, as it is in any editor that edits in place.
+    if (ui.focus != key) return .keep;
+    return null;
+}
+
+/// The field is done. A kept comment is written the way the note bar writes
+/// one, so it is one undo and one journal entry. **An emptied field is not a
+/// deletion**: the note bar deletes a comment rubbed out, and a card's field
+/// is the wrong place to do that by accident -- the author wants deleting to
+/// stay edit mode's. Do not "unify" the two.
+pub fn endEdit(s: *Session, how: Ended) void {
+    const st = &s.canvas;
+    const e = st.editing orelse return;
+    st.editing = null;
+    st.typing = false;
+    st.edit_at = .empty;
+    if (how == .drop) return;
+
+    const b = s.buffer(s.view().buffer);
+    const at = b.marks.commentIndex(e.key) orelse {
+        s.say("that comment has gone from the document", .{});
+        return;
+    };
+    const text = st.area.field.slice();
+    if (std.mem.eql(u8, text, b.marks.comments.items[at].text)) return;
+    if (text.len == 0) {
+        s.say("a comment cannot be emptied from its card -- delete it in edit mode", .{});
+        return;
+    }
     s.note.clearRetainingCapacity();
-    s.note.appendSlice(s.gpa, comment.text) catch return;
-    s.typing = .{ .comment = comment.key };
-    s.keymap.mode = .note;
+    s.note.appendSlice(s.gpa, text) catch return;
+    s.typing = .{ .comment = e.key };
+    marks.commitNote(s);
 }
 
 /// `o`: the page, at the selected card's anchor. The canvas keeps the
@@ -730,7 +888,7 @@ fn keys_of(text: []const u8) []const hlidskjalf.keys.Command {
     return Held.out.items();
 }
 
-test "enter writes the card's comment, o takes the page to its anchor and leaves the canvas focused" {
+test "enter opens the card's field, o takes the page to its anchor and leaves the canvas focused" {
     const gpa = testing.allocator;
     var buf: [12]fenrir.Page = undefined;
     var s = try sessionOf(gpa, fakePages(&buf, 10), 1, 1000, 800);
@@ -748,17 +906,87 @@ test "enter writes the card's comment, o takes the page to its anchor and leaves
     try testing.expectEqual(@as(u32, 6), s.view().currentPage());
 
     _ = s.apply(.canvas_edit);
-    try testing.expectEqual(hlidskjalf.keys.Mode.note, s.keymap.mode);
-    try testing.expectEqualStrings("on the seventh", s.note.items);
-    try testing.expect(s.typing != null and s.typing.? == .comment);
+    // The field has the keyboard, not the note bar: the reader's keymap is
+    // not asked while it is open.
+    try testing.expect(s.canvas.editing != null and s.canvas.typing);
+    try testing.expect(s.interfaceHasInput());
+    try testing.expectEqual(hlidskjalf.keys.Mode.normal, s.keymap.mode);
+    try testing.expectEqualStrings("on the seventh", s.canvas.area.field.slice());
+    endEdit(&s, .drop);
+    try testing.expect(s.canvas.editing == null and !s.interfaceHasInput());
 
     // No card selected: said, and nothing happens.
-    s.keymap.mode = .normal;
-    s.typing = null;
     c.select(null);
     _ = s.apply(.canvas_edit);
-    try testing.expectEqual(hlidskjalf.keys.Mode.normal, s.keymap.mode);
+    try testing.expect(s.canvas.editing == null);
     try testing.expect(std.mem.indexOf(u8, s.status, "no card selected") != null);
+}
+
+test "a card's field keeps several lines as one change to the comment, and escape keeps nothing" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 0, "one line");
+    toggle(&s);
+    const b = s.buffer(0);
+    const c = sync(&s, b, 0);
+    c.select(0);
+
+    _ = s.apply(.canvas_edit);
+    s.canvas.area.field.set("first\nsecond\n\nthird");
+    endEdit(&s, .keep);
+    try testing.expectEqualStrings("first\nsecond\n\nthird", b.marks.comments.items[0].text);
+    try testing.expect(!s.interfaceHasInput());
+
+    // One undo puts the old words back: the field wrote through the same
+    // path the note bar does, so it is one group and not a character each.
+    try testing.expect(try b.marks.undo(gpa));
+    try testing.expectEqualStrings("one line", b.marks.comments.items[0].text);
+
+    _ = s.apply(.canvas_edit);
+    s.canvas.area.field.set("not this");
+    endEdit(&s, .drop);
+    try testing.expectEqualStrings("one line", b.marks.comments.items[0].text);
+}
+
+test "emptying a card's field does not delete its comment" {
+    // The note bar deletes a comment that is rubbed out, and the author asked
+    // that a card not do the same: a card is a place to see comments, and
+    // deleting one is edit mode's. Do not make the two agree.
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 0, "keep me");
+    toggle(&s);
+    const b = s.buffer(0);
+    sync(&s, b, 0).select(0);
+
+    _ = s.apply(.canvas_edit);
+    s.canvas.area.field.clear();
+    endEdit(&s, .keep);
+    try testing.expectEqual(@as(usize, 1), b.marks.comments.items.len);
+    try testing.expectEqualStrings("keep me", b.marks.comments.items[0].text);
+    try testing.expect(std.mem.indexOf(u8, s.status, "cannot be emptied") != null);
+}
+
+test "a comment too long for the field is not opened, rather than cut" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    const long = try gpa.alloc(u8, edit_max + 1);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    _ = try commented(&s, 0, long);
+    toggle(&s);
+    sync(&s, s.buffer(0), 0).select(0);
+
+    _ = s.apply(.canvas_edit);
+    try testing.expect(s.canvas.editing == null);
+    try testing.expect(!s.interfaceHasInput());
+    try testing.expect(std.mem.indexOf(u8, s.status, "longer than") != null);
 }
 
 test "a card with no comment is a stub, and says so when asked to edit or go to" {
