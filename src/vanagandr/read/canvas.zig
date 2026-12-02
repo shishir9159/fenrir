@@ -85,6 +85,13 @@ const Laid = struct { first: u32 = 0, count: u32 = 0 };
 /// stays under the pointer however far the camera has moved since.
 const Grab = struct { card: u32, dx: f32, dy: f32 };
 
+/// A press, for a second one to answer: when, where, and which card it took.
+const Press = struct { at: f32, point: Point, card: u32 };
+
+/// Two presses on one card this close in time and place are a double-click.
+const double_time: f32 = 0.4;
+const double_reach: f32 = 5;
+
 /// The most a card's comment can be while it is edited here. A comment longer
 /// than this is not opened: the field would cut it, and keeping the cut would
 /// lose the rest.
@@ -120,6 +127,15 @@ pub const State = struct {
     panning: ?Point = null,
     was_down: bool = false,
     was_middle: bool = false,
+
+    /// Seconds, summed from the frames' `dt`, for telling a double-click from
+    /// two clicks. The platform layer gives no time of its own.
+    clock: f32 = 0,
+    last_press: ?Press = null,
+    /// `:canvas follow`: the camera goes to the card of the comment `]c`
+    /// takes in the document. `followed` is the last it went for.
+    follow: bool = false,
+    followed: u64 = 0,
 
     /// The card being written, and the field it is written in. `area.field`
     /// points into `edit_buf` and is re-aimed every frame, so the struct
@@ -264,9 +280,11 @@ pub fn draw(s: *Session, rect: Bounds, index: u32, over: *DrawList) !void {
     try over.fill(rect, t.ground);
     if (!c.framed and c.shown() != 0) c.fit(rect);
 
+    if (st.follow) follow(s, b, c, rect);
     try c.visible(s.gpa, rect, &st.visible);
     st.pane_at = rect;
     st.edit_at = .empty;
+    try leadersUnder(s, b, c, rect, index, over);
     const ch = s.chrome;
     const px = text_size * c.camera.zoom;
     const metrics: ?Fonts.Metrics = if (ch) |k| k.fonts.metrics(k.face, px) else null;
@@ -333,6 +351,176 @@ fn placeLine(s: *Session, ch: anytype, px: f32, text: []const u8, x: f32, baseli
     for (st.glyphs.items) |g| try over.glyph(g.dst, ch.atlas, g.src, color);
 }
 
+// -- leader lines, and following either way -------------------------------------
+
+/// Four lanes for the vertical runs, so that cards whose anchors are close do
+/// not share one line and read as one.
+const lanes = 4;
+const lane_gap: f32 = 4;
+/// How far into the pane the vertical runs keep from its edge, to the first
+/// lane.
+const lane_inset: f32 = 6;
+/// A lead's end at the page edge: a square this wide, so the line ends in
+/// something that says where it is looking.
+const dot: f32 = 5;
+
+/// A document window drawn beside a canvas, and which side of it.
+const Beside = struct { view: *hlidskjalf.View, left: bool };
+
+/// The first document window onto buffer `index` that sits beside the canvas
+/// pane `pane` and not above or below it: an elbow out of a card's side has
+/// nowhere to go otherwise, and a canvas with no document draws no leaders.
+fn besideDoc(s: *Session, index: u32, pane: Bounds) ?Beside {
+    const lay = s.layout();
+    for (s.order.items) |leaf| {
+        const v = lay.viewAt(lay.nodes.items[leaf].pane.view() orelse continue);
+        if (v.buffer != index) continue;
+        if (v.rect.max_x <= pane.min_x + 1) return .{ .view = v, .left = true };
+        if (v.rect.min_x >= pane.max_x - 1) return .{ .view = v, .left = false };
+    }
+    return null;
+}
+
+/// Where one card's leader goes, in window pixels.
+const Lead = struct {
+    /// Out of the card's near edge, at its middle height.
+    edge: f32,
+    cy: f32,
+    /// The vertical run's x, in the gutter on the canvas's side of the divider.
+    run: f32,
+    /// The anchor's line, and the page's edge it ends at.
+    ay: f32,
+    end: f32,
+    chosen: bool,
+};
+
+/// The leader for visible card `i` -- the `n`th of those in view, for its lane
+/// -- or null when it has none: a stub, an anchor on a page not in view or
+/// scrolled off the window.
+fn leadOf(s: *Session, b: *Buffer, c: *const Canvas, pane: Bounds, beside: Beside, i: u32, n: usize) ?Lead {
+    const st = &s.canvas;
+    const v = beside.view;
+    const ci = (if (i < st.comment_of.items.len) st.comment_of.items[i] else null) orelse return null;
+    const comment = b.marks.comments.items[ci];
+    const line = b.marks.firstLine(s.gpa, comment.anchor) orelse return null;
+    const mark = b.marks.items()[line];
+    const range = v.visiblePages();
+    if (mark.page < range.first or mark.page >= range.end) return null;
+
+    const at = v.windowBox(mark.page, mark.box);
+    const ay = (at.min_y + at.max_y) / 2;
+    if (ay < v.rect.min_y or ay > v.rect.max_y) return null;
+
+    const box = c.cards.items[i].box();
+    const lo = c.camera.toScreen(pane, .{ .x = box.min_x, .y = box.min_y });
+    const hi = c.camera.toScreen(pane, .{ .x = box.max_x, .y = box.max_y });
+    const page = v.pageRect(mark.page);
+    const lane: f32 = @floatFromInt(n % lanes);
+    return .{
+        .edge = if (beside.left) lo.x else hi.x,
+        .cy = (lo.y + hi.y) / 2,
+        .run = if (beside.left) pane.min_x + lane_inset + lane * lane_gap else pane.max_x - lane_inset - lane * lane_gap,
+        .ay = ay,
+        .end = if (beside.left) @min(page.max_x, v.rect.max_x - 1) else @max(page.min_x, v.rect.min_x + 1),
+        .chosen = c.selected != null and c.selected.? == i,
+    };
+}
+
+fn leadColors(s: *const Session, chosen: bool) struct { color: gelgja.Color, thick: f32 } {
+    if (chosen) return .{ .color = .{ .r = s.accent.r, .g = s.accent.g, .b = s.accent.b, .a = 0.9 }, .thick = 2 };
+    const d = s.theme.text_dim;
+    return .{ .color = .{ .r = d.r, .g = d.g, .b = d.b, .a = 0.7 }, .thick = 1 };
+}
+
+/// A leader line for each card in view whose anchor is on screen in a
+/// document window beside the canvas: out of the card's near edge, along to
+/// the gutter, up or down to the anchor's line, and across to the page's edge
+/// -- three rectangles and a dot, as the elbow lines of the next phase are,
+/// because the instance pipeline does not rotate.
+///
+/// **It stops at the page's edge and does not run to the words.** A line to
+/// the anchor's end crosses the rest of that line of text and reads as a
+/// strike-through; the anchor is already marked, and the dot says which line.
+///
+/// It is drawn in two parts. This is the card's side: the run out of the card
+/// and the vertical, drawn *before* the cards so that a card in the way hides
+/// it -- a leader across the text of the card beside its own was the first
+/// thing seen of this. `leaders` is the rest, over both panes.
+fn leadersUnder(s: *Session, b: *Buffer, c: *const Canvas, pane: Bounds, index: u32, over: *DrawList) !void {
+    const beside = besideDoc(s, index, pane) orelse return;
+    for (s.canvas.visible.items, 0..) |i, n| {
+        const lead = leadOf(s, b, c, pane, beside, i, n) orelse continue;
+        const look = leadColors(s, lead.chosen);
+        try hrun(over, lead.edge, lead.run, lead.cy, look.thick, look.color);
+        try vrun(over, lead.run, lead.cy, lead.ay, look.thick, look.color);
+    }
+}
+
+/// The other part of a leader line: from the gutter across the divider to the
+/// page's edge, and the dot. After both panes, so it is over the document as
+/// well as the canvas.
+pub fn leaders(s: *Session, canvas_node: u32, over: *DrawList) !void {
+    const lay = s.layout();
+    const pane = lay.nodes.items[canvas_node];
+    const index = pane.pane.canvas;
+    const beside = besideDoc(s, index, pane.rect) orelse return;
+    const b = s.buffer(index);
+    const c = b.canvasOf(s.gpa);
+
+    over.pushClip(pane.rect.unionWith(beside.view.rect));
+    defer over.popClip();
+    for (s.canvas.visible.items, 0..) |i, n| {
+        const lead = leadOf(s, b, c, pane.rect, beside, i, n) orelse continue;
+        const look = leadColors(s, lead.chosen);
+        try hrun(over, lead.run, lead.end, lead.ay, look.thick, look.color);
+        const x = @round(lead.end - dot / 2);
+        const y = @round(lead.ay - dot / 2);
+        try over.fill(.fromRect(x, y, x + dot, y + dot), look.color);
+    }
+}
+
+/// A horizontal run of `thick` pixels from `x0` to `x1`, in either order.
+///
+/// On whole pixels: a one-pixel line at a half coordinate is two pixels at
+/// half the coverage, and on the pane's dark ground that was a line nobody
+/// could see.
+fn hrun(over: *DrawList, x0: f32, x1: f32, y: f32, thick: f32, color: gelgja.Color) !void {
+    const top = @round(y - thick / 2);
+    try over.fill(.fromRect(@round(@min(x0, x1)), top, @round(@max(x0, x1)) + thick, top + thick), color);
+}
+
+fn vrun(over: *DrawList, x: f32, y0: f32, y1: f32, thick: f32, color: gelgja.Color) !void {
+    const left = @round(x - thick / 2);
+    try over.fill(.fromRect(left, @round(@min(y0, y1)), left + thick, @round(@max(y0, y1)) + thick), color);
+}
+
+/// With `:canvas follow` on, the camera goes to the card of the comment `]c`
+/// last took in the document. Once per comment, so that panning the canvas by
+/// hand is not undone by the next frame; and a *reveal*, not a recentre: a
+/// card already in view stays where it is and is only selected.
+fn follow(s: *Session, b: *const Buffer, c: *Canvas, view: Bounds) void {
+    const st = &s.canvas;
+    const ci = marks.focusedComment(s) orelse return;
+    const key = b.marks.comments.items[ci].key;
+    if (st.followed == key) return;
+    st.followed = key;
+    for (st.comment_of.items, 0..) |k, card| {
+        if (k == null or k.? != ci) continue;
+        if (c.cards.items[card].off) return;
+        c.select(@intCast(card));
+        c.reveal(view, @intCast(card));
+        return;
+    }
+}
+
+/// Whether a press on card `k` at `at` answers the last: the same card, soon
+/// enough, and not far off.
+fn doubled(st: *const State, k: u32, at: Point) bool {
+    const last = st.last_press orelse return false;
+    if (last.card != k or st.clock - last.at > double_time) return false;
+    return @abs(at.x - last.point.x) <= double_reach and @abs(at.y - last.point.y) <= double_reach;
+}
+
 // -- the pointer ----------------------------------------------------------------
 
 /// A press on a card selects it and a drag moves it; the middle button pans.
@@ -353,6 +541,7 @@ pub fn pointer(s: *Session, in: lyngvi.Input, down: bool) bool {
     const index = s.layout().nodes.items[node].pane.canvas;
     const c = s.buffer(index).canvasOf(s.gpa);
     const middle = in.buttons.middle;
+    st.clock += in.dt;
     defer {
         st.was_down = down;
         st.was_middle = middle;
@@ -386,6 +575,11 @@ pub fn pointer(s: *Session, in: lyngvi.Input, down: bool) bool {
         s.drag = null;
         const hit = c.hit(rect, in.mouse);
         c.select(hit);
+        // A double-click goes to the anchor, as `o` does, and is the other
+        // way in the author asked for; a single click never scrolls the page.
+        const twice = if (hit) |k| doubled(st, k, in.mouse) else false;
+        st.last_press = if (hit != null and !twice) .{ .at = st.clock, .point = in.mouse, .card = hit.? } else null;
+        if (twice) gotoAnchor(s);
         if (hit) |k| {
             const at = c.camera.toCanvas(rect, in.mouse);
             const card = c.cards.items[k];
@@ -664,6 +858,10 @@ pub fn command(s: *Session, args: []const u8) bool {
         show(s, false);
     } else if (std.mem.eql(u8, args, "off")) {
         s.layout().closeCanvas(s.gpa);
+    } else if (std.mem.eql(u8, args, "follow")) {
+        s.canvas.follow = !s.canvas.follow;
+        s.canvas.followed = 0;
+        s.say("the canvas {s} the comment ]c takes", .{if (s.canvas.follow) "follows" else "no longer follows"});
     } else if (std.mem.eql(u8, args, "restore")) {
         const n = s.buffer(s.view().buffer).canvasOf(s.gpa).restore();
         if (n == 0) s.say("no card was taken off", .{}) else s.say("{d} cards back on the canvas", .{n});
@@ -674,7 +872,7 @@ pub fn command(s: *Session, args: []const u8) bool {
             s.layout().only(s.gpa);
         }
     } else {
-        s.say(":canvas takes left, right, off, only or restore", .{});
+        s.say(":canvas takes left, right, off, only, restore or follow", .{});
         return false;
     }
     return true;
@@ -1013,4 +1211,134 @@ test "the canvas takes the focus in normal mode, whatever the page was in" {
     toggle(&s);
     try testing.expect(hasFocus(&s));
     try testing.expectEqual(hlidskjalf.keys.Mode.normal, s.keymap.mode);
+}
+
+test "a leader line crosses to the page edge with a dot, for each card whose anchor is on screen" {
+    const gpa = testing.allocator;
+    var buf: [12]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 10), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 0, "on the first page");
+    _ = try commented(&s, 6, "on the seventh");
+    toggle(&s);
+    const node = s.layout().canvasLeaf().?;
+    const rect = s.layout().nodes.items[node].rect;
+
+    var over: DrawList = .init(gpa, .fromRect(0, 0, 1000, 800));
+    defer over.deinit();
+    s.order.clearRetainingCapacity();
+    try s.layout().leaves(&s.order, gpa);
+    try draw(&s, rect, 0, &over);
+
+    // The card's side of the line is drawn first, under the cards: right
+    // after the pane's ground, thin, and before the first card's body. A
+    // card that is in the way hides it; see `leadersUnder`.
+    try testing.expect(over.instances.items.len > 3);
+    const run = over.instances.items[1];
+    try testing.expectApproxEqAbs(@as(f32, 1), run.dst[3] - run.dst[1], 1e-3);
+    try testing.expect(over.instances.items[3].dst[2] - over.instances.items[3].dst[0] > 100);
+
+    // The first page is in view and the seventh is far below it: one line.
+    const cards = over.instances.items.len;
+    try leaders(&s, node, &over);
+    try testing.expectEqual(@as(usize, 2), over.instances.items.len - cards);
+
+    // Scrolled to the seventh, the other card has one and the first has not.
+    s.view().scrollToPage(6);
+    const again = over.instances.items.len;
+    try leaders(&s, node, &over);
+    try testing.expectEqual(@as(usize, 2), over.instances.items.len - again);
+}
+
+test "no leader lines when the canvas is not beside the document" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 0, "a thought");
+
+    // The canvas alone: no document window to run to.
+    try testing.expect(command(&s, "only"));
+    const node = s.layout().canvasLeaf().?;
+    const rect = s.layout().nodes.items[node].rect;
+    var over: DrawList = .init(gpa, .fromRect(0, 0, 1000, 800));
+    defer over.deinit();
+    try draw(&s, rect, 0, &over);
+    s.order.clearRetainingCapacity();
+    try s.layout().leaves(&s.order, gpa);
+    const before = over.instances.items.len;
+    try leaders(&s, node, &over);
+    try testing.expectEqual(before, over.instances.items.len);
+}
+
+test "a double-click on a card goes to its anchor, and one click does not" {
+    const gpa = testing.allocator;
+    var buf: [12]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 10), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 6, "on the seventh");
+    toggle(&s);
+    const node = s.layout().canvasLeaf().?;
+    const rect = s.layout().nodes.items[node].rect;
+    const c = sync(&s, s.buffer(0), 0);
+    const where = c.camera.toScreen(rect, c.cards.items[0].centre());
+
+    var in: lyngvi.Input = .{};
+    in.mouse = where;
+    in.buttons.left = true;
+    try testing.expect(pointer(&s, in, true));
+    try testing.expectEqual(@as(u32, 0), s.view().currentPage());
+    in.buttons.left = false;
+    _ = pointer(&s, in, false);
+
+    // Soon, and in the same place: the second press is the double.
+    in.buttons.left = true;
+    try testing.expect(pointer(&s, in, true));
+    try testing.expectEqual(@as(u32, 6), s.view().currentPage());
+    try testing.expect(hasFocus(&s));
+
+    // Not soon: two single clicks. A second a long time after the first is
+    // not a double, or reading a card twice would throw the page about.
+    s.view().scrollToPage(0);
+    in.buttons.left = false;
+    _ = pointer(&s, in, false);
+    in.dt = 2;
+    in.buttons.left = true;
+    try testing.expect(pointer(&s, in, true));
+    try testing.expectEqual(@as(u32, 0), s.view().currentPage());
+}
+
+test "with follow on, the card of the comment ]c took is selected and shown, once" {
+    const gpa = testing.allocator;
+    var buf: [4]fenrir.Page = undefined;
+    var s = try sessionOf(gpa, fakePages(&buf, 3), 1, 1000, 800);
+    defer closeSession(&s);
+    _ = try commented(&s, 0, "first");
+    _ = try commented(&s, 2, "second");
+    toggle(&s);
+    const node = s.layout().canvasLeaf().?;
+    const rect = s.layout().nodes.items[node].rect;
+    const b = s.buffer(0);
+    const c = sync(&s, b, 0);
+    var over: DrawList = .init(gpa, .fromRect(0, 0, 1000, 800));
+    defer over.deinit();
+
+    // The second anchor in hand, as `]c` leaves it.
+    s.focus_mark = b.marks.items()[1].key;
+    s.focus_comment = b.marks.comments.items[1].key;
+    try draw(&s, rect, 0, &over);
+    try testing.expectEqual(@as(?u32, null), c.selected);
+
+    try testing.expect(command(&s, "follow"));
+    try testing.expect(s.canvas.follow);
+    try draw(&s, rect, 0, &over);
+    try testing.expectEqual(@as(?u32, 1), c.selected);
+
+    // The reader then picks the other by hand: not undone by the next frame.
+    c.select(0);
+    try draw(&s, rect, 0, &over);
+    try testing.expectEqual(@as(?u32, 0), c.selected);
+
+    try testing.expect(command(&s, "follow"));
+    try testing.expect(!s.canvas.follow);
 }

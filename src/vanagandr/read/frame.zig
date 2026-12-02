@@ -247,6 +247,12 @@ fn compose(s: *Session, list: *DrawList, over: *DrawList) !void {
         try composeView(s, v, list, over);
     }
 
+    // The leader lines out of the cards, over both panes: they cross the
+    // divider, which is the point of them.
+    if (caps.marks) {
+        if (s.layout().canvasLeaf()) |node| try canvas_mod.leaders(s, node, over);
+    }
+
     // The lines between windows, then the focus ring, on top of
     // everything so neither is covered by a page.
     s.borders.clearRetainingCapacity();

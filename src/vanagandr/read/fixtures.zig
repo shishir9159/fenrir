@@ -113,6 +113,9 @@ pub fn closeSession(s: *Session) void {
         s.tab_names.deinit(s.gpa);
         s.tab_text.deinit(s.gpa);
         s.tab_ends.deinit(s.gpa);
+        // Filled by `compose`, which no test runs, and by a test that wants
+        // the draw order.
+        s.order.deinit(s.gpa);
     }
     // A test may add a buffer of its own, without a file or fonts beside it.
     var i: u32 = 0;
